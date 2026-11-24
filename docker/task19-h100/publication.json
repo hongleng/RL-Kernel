@@ -1,0 +1,15 @@
+{
+  "state": "BUILD_IN_PROGRESS",
+  "run_id": 45123049902,
+  "run_url": "https://github.com/hongleng/RL-Kernel/actions/runs/45123049902",
+  "source_commit": "4c9ee6dcce483cf99a8385ef0a4da63fd3ed6b11",
+  "baseline_commit": "e9d52e95226b62d826f0a224bafad2cab3ed7538",
+  "infrastructure_commit": "22e521e9928c41249882c9271b7142ee1d8dc9ee",
+  "source_branch": "feat/task19-portable-logp",
+  "infrastructure_branch": "infra/task19-main-h100-image",
+  "image_repository": "ghcr.io/hongleng/rl-kernel/task19-h100",
+  "image_digest": null,
+  "selected_tests": 214,
+  "gpu_executed": false,
+  "pr_body_or_comments_modified": false
+}
