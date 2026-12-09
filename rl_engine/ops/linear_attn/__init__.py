@@ -3,24 +3,24 @@
 
 """Gated DeltaNet device operators (RFC #642 Tasks 21-23).
 
-Entry points, all taking packed variable-length sequences (``cu_seqlens`` on
-the CPU, as in the Task 20 contract) and an explicit state bank addressed by
-``indices``:
+Stateful entry points take packed variable-length sequences (``cu_seqlens`` on
+the CPU) and an explicit state bank addressed by ``indices``.
 
 * :func:`causal_conv1d_sequence`: width-W depthwise causal conv with boundary
   state in and out, forward and backward (Task 21);
 * :func:`gdn_gates` / :func:`gdn_qk_l2norm`: decay/beta gates and Q/K L2 norm
   (Task 22);
+* :func:`gdn_gated_rmsnorm`: sigmoid gated output RMSNorm with local gradients;
 * :func:`gated_delta_rule_recurrent`: the canonical fixed-order recurrence
   (Task 23), same signature and semantics as
   :func:`rl_engine.reference.linear_attn.gated_delta_rule_sequence`;
 * :mod:`.layout`: flat / group-major projection channel permutations (Task 21).
 
-The implementations are Triton kernels under
-``rl_engine/backends/shared/triton/linear_attn``. They are CUDA-qualified only;
-other devices raise. No input is modified; state banks are returned as new
-tensors in which only the slots named by ``indices`` change. Slots are
-zero-based, unique and nonnegative; there is no null sentinel (Task 20 rule).
+The state and preprocessing operators use device Triton kernels under
+``rl_engine/backends/shared/triton/linear_attn``. Gated RMSNorm also has a CPU
+reference and dispatches to native CUDA or HIP Triton. No input is modified.
+Stateful operators return new banks with updates at the slots named by
+``indices``. Slots are zero-based, unique and nonnegative (Task 20 rule).
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ __all__ = [
     "flat_qkv_tp_index",
     "flat_to_group_major_index",
     "gated_delta_rule_recurrent",
+    "gdn_gated_rmsnorm",
     "gdn_gates",
     "gdn_qk_l2norm",
     "group_major_to_flat_index",
@@ -94,18 +95,40 @@ def _check_indices(indices: torch.Tensor, sequences: int, blocks: int, device) -
         raise ValueError("indices must name unique nonnegative in-range state slots")
 
 
-def gdn_gates(a, b, A_log, dt_bias):
-    """FP32 ``(g, beta)`` ``[T, HV]`` with the ``vllm_decode_v1`` gate formulas."""
-    from rl_engine.backends.shared.triton.linear_attn.gdn_gates import gdn_gates as _gates
+def gdn_gated_rmsnorm(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Normalize x [T, HV, 128], then apply plain weight [128] and sigmoid(z).
 
-    return _gates(a, b, A_log, dt_bias)
+    x and z share a BF16 or FP32 dtype. Weight may independently be BF16 or
+    FP32. The operation stores the FP32 result in x's dtype and supports
+    first-order gradients in x, z and weight. Native CUDA accepts at most
+    2**31 - 1 elements in x because its kernel uses 32-bit row offsets.
+    """
+    from rl_engine.runtime.registry import kernel_registry
+
+    if x.device.type not in ("cpu", "cuda"):
+        raise ValueError("gdn_gated_rmsnorm requires a CPU, CUDA or HIP device")
+    op = kernel_registry.get_op("gdn_gated_rmsnorm", device=x.device)
+    return op(x, z, weight, eps=eps)
+
+
+def gdn_gates(a, b, A_log, dt_bias):
+    """FP32 ``(g, beta)`` ``[T, HV]`` with local first-order gradients."""
+    from ._gdn_preprocessing import GDNDecayBeta
+
+    return GDNDecayBeta.apply(a, b, A_log, dt_bias)
 
 
 def gdn_qk_l2norm(x):
-    """FP32 ``x / sqrt(sum(x*x) + 1e-6)`` over the last axis (the in-kernel Q/K norm)."""
-    from rl_engine.backends.shared.triton.linear_attn.gdn_gates import gdn_qk_l2norm as _norm
+    """FP32 last-axis L2 normalization with a local first-order gradient."""
+    from ._gdn_preprocessing import GDNQKL2Norm
 
-    return _norm(x)
+    return GDNQKL2Norm.apply(x)
 
 
 def gated_delta_rule_recurrent(

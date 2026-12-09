@@ -66,6 +66,10 @@ class _KernelEnumMeta(EnumMeta):
 
 
 class OpBackend(Enum, metaclass=_KernelEnumMeta):
+    PYTORCH_GDN_GATED_RMSNORM = "rl_engine.ops.linear_attn._gdn_gated_rmsnorm.PyTorchGatedRMSNorm"
+    CUDA_GDN_GATED_RMSNORM = "rl_engine.ops.linear_attn._gdn_gated_rmsnorm.CudaGatedRMSNorm"
+    ROCM_GDN_GATED_RMSNORM = "rl_engine.ops.linear_attn._gdn_gated_rmsnorm.RocmGatedRMSNorm"
+
     # NVIDIA optimized stack
     FLASH_ATTN = "rl_engine.kernels.ops.cuda.attention.flash_attn.FlashAttentionOp"
     FLASHINFER = "rl_engine.kernels.ops.cuda.flashinfer.FlashInferOp"
@@ -542,6 +546,7 @@ class KernelRegistry:
 
         self._priority_map = {
             "cuda": {
+                "gdn_gated_rmsnorm": [OpBackend.CUDA_GDN_GATED_RMSNORM],
                 "logp": [
                     OpBackend.CUDA_FUSED_LOGP_GENERIC,
                     OpBackend.FLASHINFER,
@@ -622,6 +627,7 @@ class KernelRegistry:
                 ],
             },
             "rocm": {
+                "gdn_gated_rmsnorm": [OpBackend.ROCM_GDN_GATED_RMSNORM],
                 "logp": [
                     OpBackend.ROCM_AITER,
                     OpBackend.TRITON_GENERIC,
@@ -715,6 +721,7 @@ class KernelRegistry:
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
             },
             "cpu": {
+                "gdn_gated_rmsnorm": [OpBackend.PYTORCH_GDN_GATED_RMSNORM],
                 "logp": [OpBackend.PYTORCH_NATIVE],
                 "logp_deterministic": [OpBackend.PYTORCH_NATIVE],
                 "logp_deterministic_indexed": [OpBackend.PYTORCH_NATIVE],
@@ -1053,7 +1060,8 @@ class KernelRegistry:
         """Select the best legacy operator for the requested device."""
 
         platform = self._platform_for_device(device)
-        candidates = self._priority_map.get(platform, {}).get(op_type, [OpBackend.PYTORCH_NATIVE])
+        default = [] if op_type == "gdn_gated_rmsnorm" else [OpBackend.PYTORCH_NATIVE]
+        candidates = self._priority_map.get(platform, {}).get(op_type, default)
 
         for backend in candidates:
             op_instance = self._get_or_create_backend(backend)

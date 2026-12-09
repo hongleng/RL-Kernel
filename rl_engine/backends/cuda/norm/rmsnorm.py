@@ -114,3 +114,20 @@ class RMSNormCudaOp:
         rstd = torch.rsqrt(x32.square().mean(dim=-1) + float(eps))
         rows = grad_output.float() * x32 * rstd.unsqueeze(-1)
         return {"weight": rows}
+
+
+def gated_rmsnorm_forward(x, z, weight, eps):
+    # ABI 3 requires the FP32 backward. Older extensions used an FP64 retry.
+    if (
+        not _EXT_AVAILABLE
+        or getattr(_C, "rmsnorm_gated_api_version", None) != 3
+        or not hasattr(_C, "rmsnorm_gated_forward")
+        or not hasattr(_C, "rmsnorm_gated_backward_dx")
+    ):
+        raise RuntimeError("GDN gated RMSNorm requires the CUDA extension with gated RMSNorm ABI 3")
+    y, rstd = _C.rmsnorm_gated_forward(x, weight, z, eps)
+    return y, rstd
+
+
+def gated_rmsnorm_backward_dx(dy, x, z, weight, rstd, eps):
+    return _C.rmsnorm_gated_backward_dx(dy, x, weight, z, rstd, eps)

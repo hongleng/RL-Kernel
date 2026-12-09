@@ -9,6 +9,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <assert.h>
+#include <cfloat>
 
 template <typename scalar_t>
 __device__ __forceinline__ float load_as_float(const scalar_t* ptr) {
@@ -189,6 +190,115 @@ __global__ void rmsnorm_bwd_dx_kernel(
 }
 
 
+#if !defined(USE_ROCM)
+// Qwen4 uses a plain weight and an FP32 sigmoid before the final store.
+__device__ __forceinline__ float gate_activation(float z) {
+    return 1.0f / (1.0f + expf(-z));
+}
+
+
+template <typename scalar_t, typename weight_t>
+__global__ void rmsnorm_gated_fwd_kernel(
+    const scalar_t* __restrict__ x,
+    const weight_t* __restrict__ weight,
+    const scalar_t* __restrict__ gate,
+    scalar_t* __restrict__ y,
+    float* __restrict__ rstd,
+    int H,
+    float eps
+) {
+    int row = blockIdx.x;
+    int col = threadIdx.x;
+    int index = row * H + col;
+
+    float xv = load_as_float<scalar_t>(x + index);
+    float sum = block_reduce_sum(xv * xv);
+    float row_rstd = rsqrtf(sum / static_cast<float>(H) + eps);
+    if (col == 0) {
+        rstd[row] = row_rstd;
+    }
+
+    float wv = load_as_float<weight_t>(weight + col);
+    float zv = load_as_float<scalar_t>(gate + index);
+    float out = xv * row_rstd * wv * gate_activation(zv);
+    store_from_float<scalar_t>(y + index, out);
+}
+
+
+__device__ __forceinline__ int gated_max_exponent(int exponent) {
+    __shared__ int exponents[128];
+    const int col = threadIdx.x;
+    exponents[col] = exponent;
+    __syncthreads();
+    for (int stride = 64; stride > 0; stride >>= 1) {
+        if (col < stride) {
+            exponents[col] = max(exponents[col], exponents[col + stride]);
+        }
+        __syncthreads();
+    }
+    return exponents[0];
+}
+
+
+template <typename scalar_t, typename weight_t>
+__global__ void rmsnorm_gated_bwd_dx_kernel(
+    const scalar_t* __restrict__ dy,
+    const scalar_t* __restrict__ x,
+    const weight_t* __restrict__ weight,
+    const scalar_t* __restrict__ gate,
+    const float* __restrict__ rstd,
+    scalar_t* __restrict__ dx,
+    int H,
+    float eps
+) {
+    int row = blockIdx.x;
+    int col = threadIdx.x;
+    int index = row * H + col;
+
+    float xv = load_as_float<scalar_t>(x + index);
+    float dyv = load_as_float<scalar_t>(dy + index);
+    float wv = load_as_float<weight_t>(weight + col);
+    float zv = load_as_float<scalar_t>(gate + index);
+    float r = rstd[row];
+    float v = xv * r;
+    float sigmoid = gate_activation(zv);
+    float scale = (wv * sigmoid) * fminf(r, 1.0f);
+    float grad = dyv * scale;
+    float output_scale = fmaxf(r, 1.0f);
+    bool active = dyv != 0.0f && wv != 0.0f && sigmoid != 0.0f;
+    bool range_risk = fabsf(grad) * output_scale > 0x1p120f
+        || (active && (fabsf(scale) < FLT_MIN || fabsf(grad) < FLT_MIN));
+    bool scaled = __syncthreads_or(range_risk && r > 0.0f && isfinite(r));
+    int output_exponent = 0;
+    if (scaled) {
+        // Carry the common exponent outside the VJP to keep products in range.
+        int dy_e, w_e, g_e, r_e;
+        float dy_m = frexpf(dyv, &dy_e);
+        float w_m = frexpf(wv, &w_e);
+        float g_m = frexpf(sigmoid, &g_e);
+        int exponent = active ? dy_e + w_e + g_e : -512;
+        int row_exponent = gated_max_exponent(exponent);
+        grad = ldexpf((dy_m * w_m) * g_m, exponent - row_exponent);
+        output_scale = frexpf(r, &r_e);
+        output_exponent = row_exponent + r_e;
+    }
+
+    float inv_h = 1.0f / static_cast<float>(H);
+    float p = block_reduce_sum(grad * (v * inv_h));
+    float c = p * r;
+    float b = __fmaf_rn(-c, xv, grad);
+    __syncthreads();  // All lanes must read p before reusing the scratch.
+    float q = block_reduce_sum(b * (v * inv_h));
+    float tangent = __fmaf_rn(-v, q, b);
+    float radial_ratio = (eps * r) * r;
+    float out = __fmaf_rn(xv * c, radial_ratio, tangent) * output_scale;
+    if (scaled) {
+        out = ldexpf(out, output_exponent);
+    }
+    store_from_float<scalar_t>(dx + index, out);
+}
+#endif
+
 template <typename scalar_t>
 __global__ void rmsnorm_partial_dw_kernel(
     const scalar_t* __restrict__ dy,
@@ -307,6 +417,77 @@ void rmsnorm_backward_dx_cuda(
     });
 }
 
+
+#if !defined(USE_ROCM)
+void rmsnorm_gated_forward_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor gate,
+    torch::Tensor y,
+    torch::Tensor rstd,
+    double eps
+) {
+    const c10::cuda::CUDAGuard device_guard(x.device());
+    int T = x.size(0);
+    if (T == 0) return;
+    int H = x.size(1);
+    // The gated binding fixes H=128, one column per thread.
+    size_t smem = H * sizeof(float);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    AT_DISPATCH_FLOATING_TYPES_AND(at::kBFloat16, x.scalar_type(), "rmsnorm_gated_forward_cuda", [&] {
+        using x_t = scalar_t;
+        AT_DISPATCH_FLOATING_TYPES_AND(at::kBFloat16, weight.scalar_type(), "rmsnorm_gated_forward_weight_cuda", [&] {
+            using w_t = scalar_t;
+            rmsnorm_gated_fwd_kernel<x_t, w_t><<<T, H, smem, stream>>>(
+                x.data_ptr<x_t>(), weight.data_ptr<w_t>(), gate.data_ptr<x_t>(),
+                y.data_ptr<x_t>(), rstd.data_ptr<float>(),
+                H, static_cast<float>(eps));
+        });
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+
+void rmsnorm_gated_backward_dx_cuda(
+    torch::Tensor dy,
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor gate,
+    torch::Tensor rstd,
+    torch::Tensor dx,
+    double eps
+) {
+    const c10::cuda::CUDAGuard device_guard(x.device());
+    int T = x.size(0);
+    if (T == 0) return;
+    int H = x.size(1);
+    // The gated binding fixes H=128, one column per thread.
+    size_t smem = H * sizeof(float);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    // The binding accepts FP32 and BF16 independently for x and weight.
+    const auto launch = [&](auto x_type, auto weight_type) {
+        using x_t = decltype(x_type);
+        using w_t = decltype(weight_type);
+        rmsnorm_gated_bwd_dx_kernel<x_t, w_t><<<T, H, smem, stream>>>(
+            dy.data_ptr<x_t>(), x.data_ptr<x_t>(), weight.data_ptr<w_t>(),
+            gate.data_ptr<x_t>(), rstd.data_ptr<float>(), dx.data_ptr<x_t>(),
+            H, static_cast<float>(eps));
+    };
+    const bool bf16_weight = weight.scalar_type() == at::kBFloat16;
+    if (x.scalar_type() == at::kBFloat16) {
+        if (bf16_weight) launch(at::BFloat16{}, at::BFloat16{});
+        else launch(at::BFloat16{}, float{});
+    } else {
+        if (bf16_weight) launch(float{}, at::BFloat16{});
+        else launch(float{}, float{});
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+#endif
 
 void rmsnorm_backward_partial_dw_cuda(
     torch::Tensor dy,

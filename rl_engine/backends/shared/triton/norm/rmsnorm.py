@@ -14,6 +14,10 @@ from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
 if _TRITON_AVAILABLE:
 
     @triton.jit
+    def _rms_rstd(x, H: tl.constexpr, EPS: tl.constexpr):
+        return tl.rsqrt(tl.sum(x * x, axis=0) / H + EPS)
+
+    @triton.jit
     def _rmsnorm_fwd_kernel(
         X,
         W,
@@ -31,8 +35,7 @@ if _TRITON_AVAILABLE:
         x = tl.load(X + row * H + offs, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(W + offs, mask=mask, other=0.0).to(tl.float32)
 
-        ss = tl.sum(x * x, axis=0)
-        rstd = tl.rsqrt(ss / H + EPS)
+        rstd = _rms_rstd(x, H, EPS)
         y = x * rstd * w
 
         tl.store(Y + row * H + offs, y, mask=mask)
