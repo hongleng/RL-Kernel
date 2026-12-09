@@ -48,17 +48,42 @@ explicit epsilon term. CUDA and Triton use explicit FP32 FMA for the projection
 updates. CPU compensates the product rounding in the first residual. When
 intermediate products approach FP32 range limits, the VJP carries a common
 binary exponent outside the row computation. The gate derivative uses a stable
-sigmoid slope for saturated logits. The FP32 weight contributions are folded
-in the call's token-major then head-major order before casting to the weight
-dtype. Aggregating the same weight across packed calls in canonical logical
-order requires the caller to preserve FP32 row contributions until aggregation.
-The public call returns the local gradient. Its tests verify contribution
-order, padding exclusion, and final cast with a local canonical session.
+sigmoid slope for saturated logits.
+
+### Canonical weight contributions
+
+For `[T, H_V, 128]` activations, each FP32 contribution is
+`(dy.float() * sigmoid(z.float())) * (x.float() * saved_rstd)`. It has logical
+shape `[T, H_V, 128]` and is laid out as `[T * H_V, 128]` for the local VJP,
+with row `t * H_V + h` and one column per hidden feature. Fold each column
+from FP32 `+0` in ascending token order and then ascending value-head order.
+Cast the completed `[128]` gradient once to the weight dtype.
+
+The canonical contribution test uses `(sequence_id, token_index, value_head)`
+keys and the shared `CanonicalBackwardSession`. It submits reordered fragments
+in reverse order, drops padding with a negative sequence ID, and folds rows
+in lexicographic key order. It checks the FP32 aggregate and compares the
+final cast bitwise with the equivalent single call in canonical order. Model
+integration owns cross-chunk and cross-rank aggregation. Its tests should retain
+the FP32 rows until they can apply that single ordered fold and compare the
+result to the canonical reference. The public operator returns a local VJP.
+See the [gate parameter contributions](gdn.md#canonical-gate-parameter-contributions)
+for `dA_log` and `ddt_bias`.
 
 Accuracy against the independent, same-source FP32 oracle uses the
 [WS1 reduction thresholds](../contracts/ws1-numerical-precision-standard.md).
 The Qwen4 tests also check the final BF16 store and compare gradients against
 the mathematical FP64 oracle rounded to the relevant input dtype.
+
+Extreme FP32 distributions outside the existing WS1 matrix remain diagnostic.
+The mixed-exponent and cancellation cases are retained. In the large
+mixed-exponent case the third `dX` element is `0` in production and `NaN`
+in the registered reference, with a mathematical value of `0.5`. In the
+`dW` cancellation fixture, the contribution sequence is `2**25`, thirty
+values of `0.25`, then `-2**25`. The ordered FP32 fold rounds away the small
+addends and returns `0`. The registered FP32 gold returned `4` in the recorded
+CPU run, and the mathematical sum is `7.5`. The existing WS1 accuracy and
+invariance gates and tolerances apply to the existing matrix.
 
 ## Tests
 

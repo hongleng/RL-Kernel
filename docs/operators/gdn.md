@@ -91,6 +91,25 @@ inverse norm in FP32. All local gradients are cast once to their input dtype.
 Zero tokens skip the forward kernels and produce empty row gradients and zero
 parameter gradients.
 
+### Canonical gate parameter contributions
+
+`dA_log` and `ddt_bias` each have an FP32 contribution tensor of shape `[T, H_V]`.
+One row identifies a logical `(sequence_id, token_index)` and one column
+identifies a value head, with no head dimension in the row key. `dA_log` uses
+`grad_g * saved_g`. `ddt_bias` uses `grad_g * (-exp(A_log.float()) * slope)`,
+with the slope defined above. The local VJP starts each column at FP32 `+0`,
+left-folds input token rows, and casts the completed `[H_V]` result once to
+the corresponding parameter dtype.
+
+The canonical contribution test submits reordered fragments in reverse order
+and filters padding by negative sequence ID. `CanonicalBackwardSession` sorts
+the valid rows lexicographically per parameter. The test checks the FP32
+aggregate and the final cast bitwise against the equivalent single call in
+canonical order. Model integration tests should match this reference for
+cross-chunk and cross-rank aggregation of the FP32 contributions. The public
+operator returns local VJPs. The [gated norm](gdn-gated-rmsnorm.md#canonical-weight-contributions)
+uses an additional value-head field in its row key.
+
 Parameter handling:
 
 - Qwen3.6 stores `A_log`/`dt_bias` in BF16. Both entry points accept BF16 or
