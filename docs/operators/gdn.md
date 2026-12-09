@@ -1,19 +1,20 @@
 # Gated DeltaNet device operators
 
-CUDA/Triton operators for the Gated DeltaNet (GDN) layers of hybrid models,
-written for [RFC #642][rfc] Tasks 21-23 (Qwen3.6-35B-A3B). They execute the
-contract and reference of Task 20 ([GDN contract](../contracts/gdn.md)) on the
-GPU. Entry points live in `rl_engine.ops.linear_attn`; kernels live in
-`rl_engine/backends/shared/triton/linear_attn/`.
+Entry points for Gated DeltaNet (GDN) layers live in `rl_engine.ops.linear_attn`.
+The [RFC #642][rfc] Tasks 21–23 device kernels live in
+`rl_engine/backends/shared/triton/linear_attn/` and implement the
+[Task 20 GDN contract](../contracts/gdn.md). The
+[Qwen4 gated RMSNorm](gdn-gated-rmsnorm.md) has its own CPU, CUDA and ROCm providers.
 
 | Entry point | Task | Purpose |
 | --- | --- | --- |
 | `GDNProjectionGeometry`, `reorder_qkv_channels`, `flat_qkv_tp_index`, `split_group_major_qkvz` | 21 | q/k/v projection and conv channel layouts |
 | `causal_conv1d_sequence` | 21 | width-W depthwise causal conv with boundary state; forward and backward |
-| `gdn_gates`, `gdn_qk_l2norm` | 22 | decay/beta gates and Q/K L2 norm (`vllm_decode_v1` formulas) |
+| `gdn_gates`, `gdn_qk_l2norm` | 22 / QW4-15 | decay/beta gates and Q/K L2 norm with local first-order gradients |
 | `gated_delta_rule_recurrent` | 23 | canonical fixed-order recurrence; same signature as `gated_delta_rule_sequence` |
+| [`gdn_gated_rmsnorm`](gdn-gated-rmsnorm.md) | QW4-15 | sigmoid gated output RMSNorm and local gradients |
 
-All entry points take packed variable-length sequences: `cu_seqlens` is a CPU
+Stateful entry points take packed variable-length sequences: `cu_seqlens` is a CPU
 int vector, as in the Task 20 contract. Each sequence names its own state slot
 through `indices`: zero-based, unique and nonnegative, with no null sentinel.
 The operators never modify their inputs. A state bank is returned as a new
@@ -75,12 +76,20 @@ fixed tile order, so they are deterministic run to run.
 ```text
 g    = -exp(f32(A_log)) * (x <= 20 ? log(1 + exp(x)) : x),  x = f32(a) + f32(dt_bias)
 beta = sigmoid(f32(b))                      # FP32, not rounded to b's dtype
-q    = q / sqrt(sum(q*q) + 1e-6) * K^-0.5;   k = k / sqrt(sum(k*k) + 1e-6)
+norm(x) = x / sqrt(sum(x*x) + 1e-6)   # separately for each Q and K head
 ```
 
 These are the `vllm_decode_v1` formulas, using Triton's `tl.exp`, `tl.log`,
 `tl.sigmoid` and `tl.sqrt`. The recurrent kernel inlines the same
-`@triton.jit` helpers.
+`@triton.jit` helpers and applies its Q scaling separately.
+
+The standalone operators support first-order PyTorch autograd. Gate backward
+uses the FP32 forward `g` and `beta`, with softplus slope `sigmoid(x)` for
+`x <= 20` and `1` above it. `dA_log` and `ddt_bias` left-fold their FP32
+contributions in input token order. Q/K backward recomputes the per-head
+inverse norm in FP32. All local gradients are cast once to their input dtype.
+Zero tokens skip the forward kernels and produce empty row gradients and zero
+parameter gradients.
 
 Parameter handling:
 

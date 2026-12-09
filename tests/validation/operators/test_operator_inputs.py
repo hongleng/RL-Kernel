@@ -8,8 +8,11 @@ import argparse
 import pytest
 import torch
 
+from rl_engine.ops.linear_attn._gdn_gated_rmsnorm import PyTorchGatedRMSNorm
+from rl_engine.validation.operators import operator_specs, run_operator_suite
 from rl_engine.validation.operators.operator_inputs import make_operator_inputs, operator_shape_name
 from rl_engine.validation.operators.operator_specs import (
+    OP_SPECS,
     make_candidate,
     make_operator_case,
     operator_names,
@@ -101,6 +104,65 @@ def test_cp_attention_operator_spec_registers_backward_grad_inputs():
     assert case.op_class == "attention"
     assert case.grad_input_names == ("q", "k", "v")
     assert candidate.name == "pytorch-cp_attention"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_gated_rmsnorm_gtest_checks_all_local_gradients(dtype):
+    args = _args(op="gdn_gated_rmsnorm", candidate="pytorch", input_mode="random")
+    case = make_operator_case(args, dtype, torch.device("cpu"))
+    assert case.inputs["x"].shape == case.inputs["z"].shape == (2, 32, 128)
+    assert case.inputs["weight"].shape == (128,)
+
+    report = run_operator_suite(
+        args.op, candidates=[make_candidate(args)], cases=[case], check_grad=True
+    )
+    assert report.passed
+    outputs = report.candidates[0].cases[0].outputs
+    assert all(check.gold_dtype == "torch.float32" for check in outputs)
+    assert tuple(check.message for check in outputs[1:]) == (
+        "gradient:x",
+        "gradient:z",
+        "gradient:weight",
+    )
+
+
+def test_gated_rmsnorm_checker_rejects_provider_family_mismatch(monkeypatch):
+    args = _args(op="gdn_gated_rmsnorm", candidate="cuda")
+    providers = OP_SPECS[args.op].candidate_paths
+    monkeypatch.setitem(providers, "cuda", providers["pytorch"])
+    with pytest.raises(RuntimeError, match="requested 'cuda'.*provider reports 'pytorch'"):
+        make_candidate(args)
+
+
+def test_gated_rmsnorm_checker_rejects_missing_provider_family(monkeypatch):
+    args = _args(op="gdn_gated_rmsnorm", candidate="cuda")
+    cpu_provider = PyTorchGatedRMSNorm()
+    monkeypatch.setattr(operator_specs, "_load_object", lambda _: lambda: cpu_provider.__call__)
+    with pytest.raises(RuntimeError, match="requested 'cuda'.*provider reports None"):
+        make_candidate(args)
+
+
+@pytest.mark.parametrize("backend", ["cuda", "triton"])
+def test_gated_rmsnorm_checker_rejects_cpu_for_gpu_provider(backend):
+    args = _args(op="gdn_gated_rmsnorm", candidate=backend)
+    case = make_operator_case(args, torch.float32, torch.device("cpu"))
+    with pytest.raises(RuntimeError, match=f"candidate {backend} requires"):
+        run_operator_suite(args.op, candidates=[make_candidate(args)], cases=[case])
+
+
+def test_gated_rmsnorm_registered_fp32_dx_keeps_epsilon_for_uniform_rows():
+    args = _args(op="gdn_gated_rmsnorm", seq=1)
+    case = make_operator_case(args, torch.float32, torch.device("cpu"))
+    x = torch.full_like(case.inputs["x"], 0.0625).requires_grad_()
+    z = torch.zeros_like(case.inputs["z"])
+    weight = torch.ones_like(case.inputs["weight"])
+
+    y = case.gold_fn(x, z, weight, eps=args.eps)
+    (dx,) = torch.autograd.grad(y, x, torch.full_like(y, 1024.0))
+
+    # Decimal oracle for 512 * eps / (0.0625**2 + eps)**1.5.
+    expected = torch.full_like(x, 2.096346951253094)
+    torch.testing.assert_close(dx, expected, atol=1e-6, rtol=0)
 
 
 def test_constant_linear_logp_inputs_match_operator_contract():

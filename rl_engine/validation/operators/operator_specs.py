@@ -22,6 +22,7 @@ class OperatorSpec:
     gold_method: str
     candidate_paths: dict[str, str]
     grad_input_names: tuple[str, ...] = ()
+    gold_grad_dtype: torch.dtype | None = None
 
 
 def _load_object(path: str) -> Any:
@@ -45,6 +46,19 @@ OP_SPECS = {
             "ascend": "rl_engine.kernels.ops.ascend.norm.rmsnorm.RMSNormAscendOp",
         },
         grad_input_names=("x", "weight"),
+    ),
+    "gdn_gated_rmsnorm": OperatorSpec(
+        name="gdn_gated_rmsnorm",
+        op_class="reduction",
+        gold_path="rl_engine.reference.norm.qwen4_gated_rmsnorm_gold.Qwen4GatedRMSNormGold",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.ops.linear_attn._gdn_gated_rmsnorm.PyTorchGatedRMSNorm",
+            "cuda": "rl_engine.ops.linear_attn._gdn_gated_rmsnorm.CudaGatedRMSNorm",
+            "triton": "rl_engine.ops.linear_attn._gdn_gated_rmsnorm.RocmGatedRMSNorm",
+        },
+        grad_input_names=("x", "z", "weight"),
+        gold_grad_dtype=torch.float32,
     ),
     "qk_norm": OperatorSpec(
         name="qk_norm",
@@ -365,6 +379,7 @@ def make_operator_case(
         inputs=make_operator_inputs(args.op, args, dtype, device),
         gold_fn=gold_fn,
         grad_input_names=spec.grad_input_names,
+        gold_grad_dtype=spec.gold_grad_dtype,
     )
 
 
@@ -374,6 +389,13 @@ def make_candidate(args: argparse.Namespace) -> CandidateSpec:
 
     if candidate_name in spec.candidate_paths:
         candidate_op = _load_object(spec.candidate_paths[candidate_name])()
+        if args.op == "gdn_gated_rmsnorm":
+            actual_backend = getattr(candidate_op, "family", None)
+            if actual_backend != candidate_name:
+                raise RuntimeError(
+                    f"requested {candidate_name!r} for {args.op}, "
+                    f"provider reports {actual_backend!r}"
+                )
         if args.op == "logp" and candidate_name == "cuda-sm90":
             candidate_op = _LogpSM90CandidateAdapter(candidate_op)
         return CandidateSpec(

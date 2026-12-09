@@ -29,6 +29,8 @@ class OperatorCase:
     inputs: Mapping[str, Any]
     gold_fn: Callable[..., Any]
     grad_input_names: tuple[str, ...] = ()
+    gold_grad_dtype: torch.dtype | None = None
+    grad_outputs: tuple[torch.Tensor, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -217,14 +219,18 @@ def _run_case_backward(
         raise ValueError(f"case {case.name!r} does not declare gradient inputs")
 
     candidate_inputs = _clone_inputs_for_backward(case.inputs, case.grad_input_names)
-    gold_inputs = _clone_inputs_for_backward(case.inputs, case.grad_input_names)
+    gold_inputs = _clone_inputs_for_backward(
+        case.inputs, case.grad_input_names, dtype=case.gold_grad_dtype
+    )
     candidate_outputs = _flatten_tensors(_call_candidate(candidate.fn, candidate_inputs))
     gold_outputs = _flatten_tensors(case.gold_fn(**gold_inputs))
     # Candidate and gold must use the same upstream gradients; otherwise we
     # would compare different vector-Jacobian products.
     # grad_mode="ones" is the old output.sum().backward() smoke path.
     # grad_mode="random" is closer to training, where dL/doutput is non-uniform.
-    grad_outputs = _make_grad_outputs(candidate_outputs, grad_mode=grad_mode, seed=grad_seed)
+    grad_outputs = case.grad_outputs
+    if grad_outputs is None:
+        grad_outputs = _make_grad_outputs(candidate_outputs, grad_mode=grad_mode, seed=grad_seed)
     shared_upstreams = [
         grad.to(device=output.device, dtype=output.dtype)
         for grad, output in zip(grad_outputs, candidate_outputs, strict=True)
@@ -394,6 +400,8 @@ def _call_candidate(candidate: Callable[..., Any] | Any, inputs: Mapping[str, An
 def _clone_inputs_for_backward(
     inputs: Mapping[str, Any],
     grad_input_names: tuple[str, ...],
+    *,
+    dtype: torch.dtype | None = None,
 ) -> dict[str, Any]:
     grad_names = set(grad_input_names)
     cloned: dict[str, Any] = {}
@@ -403,6 +411,8 @@ def _clone_inputs_for_backward(
             if name in grad_names:
                 if not tensor.is_floating_point():
                     raise TypeError(f"gradient input {name!r} must be floating point")
+                if dtype is not None:
+                    tensor = tensor.to(dtype=dtype)
                 tensor.requires_grad_(True)
             cloned[name] = tensor
         else:
