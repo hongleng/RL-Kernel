@@ -1,0 +1,104 @@
+{
+  "requested_provider": "pytorch",
+  "actual_provider": "pytorch",
+  "provider_class": "PyTorchGatedRMSNorm",
+  "native_extension": null,
+  "torch": "2.12.1+cu126",
+  "cuda": "12.6",
+  "hip": null,
+  "device": "cpu",
+  "gold_source_sha256": "76015bb58b4eea336f52afdb9c58b30feb02ab6d3f916bc26953a5fd2d1811cc",
+  "gold_tensors": {
+    "y": {
+      "sha256": "73e464faaee33733b3fc98a1aee18959435686ab0f25041a5e0b09b1b0ba419d",
+      "shape": [
+        5,
+        32,
+        128
+      ],
+      "dtype": "torch.float32"
+    },
+    "z": {
+      "sha256": "fd749094048873a1ce111ee3b6fc31e385682ed302559abd2a010d6f9dd1ec58",
+      "shape": [
+        5,
+        32,
+        128
+      ],
+      "dtype": "torch.float32"
+    },
+    "weight": {
+      "sha256": "8526f06bc2529507e2cdbda15bd6ce3041bec41017d71abf0420df2641c1af04",
+      "shape": [
+        128
+      ],
+      "dtype": "torch.float32"
+    },
+    "x": {
+      "sha256": "ed69d0d80fbe20eec4b987527dd60c8bfe8f80c5a0e5e9c6d8158cc6a903cf2e",
+      "shape": [
+        5,
+        32,
+        128
+      ],
+      "dtype": "torch.float32"
+    }
+  },
+  "inputs": {
+    "x": {
+      "sha256": "2347cba135d213fbbefe717b3312ca12d5bad47e001ed02e8afad0fee9fae76a",
+      "shape": [
+        5,
+        32,
+        128
+      ],
+      "dtype": "torch.float32"
+    },
+    "z": {
+      "sha256": "44da555c9717de6d580cc678d9e185ebbeecf10390cfd4007c3c76586bfa7f4b",
+      "shape": [
+        5,
+        32,
+        128
+      ],
+      "dtype": "torch.float32"
+    },
+    "weight": {
+      "sha256": "a7d8e725a8cf03aa36892ed1f241aa5d45c82a68900b3d8e2e4a18bad985a134",
+      "shape": [
+        128
+      ],
+      "dtype": "torch.float32"
+    },
+    "eps": 1e-06,
+    "dy": {
+      "sha256": "2347cba135d213fbbefe717b3312ca12d5bad47e001ed02e8afad0fee9fae76a",
+      "shape": [
+        5,
+        32,
+        128
+      ],
+      "dtype": "torch.float32"
+    }
+  },
+  "checker_sha256": "a92eded2e4f5599e63507d448d4284e81da955b9a9ff80c83aef5442a0f4236a",
+  "execution_trace_sha256": "64c5266576da50b917ec7f5f3223a279fa97c62f7c66476545222ddde969baf9",
+  "backward_runtime": {
+    "kind": "rms_norm_gated",
+    "implementation_ids": [
+      "rl_engine.reference.norm.qwen4_gated_rmsnorm.gated_rmsnorm_backward_dx",
+      "rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32"
+    ],
+    "kernel_ids": [
+      "rl_engine.reference.norm.qwen4_gated_rmsnorm.gated_rmsnorm_backward_dx",
+      "rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32"
+    ],
+    "kernel_id": "rl_engine.reference.norm.qwen4_gated_rmsnorm.gated_rmsnorm_backward_dx+rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32",
+    "impl": "pytorch_rmsnorm_gated_dx_declared_fp32_rowfold_dw",
+    "family": "pytorch",
+    "execution_count": 1
+  },
+  "kernels": {},
+  "stream_handle": null,
+  "fallback": false
+}

@@ -1,0 +1,9 @@
+benchmarks/operators/embedding/benchmark_qwen4_ple_hash.py
+docs/.nav.yml
+docs/operators/README.md
+docs/operators/qwen4-ple-hash.md
+rl_engine/models/qwen4/ple.py
+scripts/validate_qwen4_ple_hash.sh
+tests/models/qwen4/test_ple_ngram_hash.py
+tools/validation/models/qwen4_ple_hash_device_nodes.txt
+tools/validation/models/qwen4_ple_hash_witness.py

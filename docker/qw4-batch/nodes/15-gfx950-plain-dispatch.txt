@@ -1,0 +1,1 @@
+tests/ops/norm/test_rms_norm.py::test_registry_dispatches_rms_norm

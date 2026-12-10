@@ -1,0 +1,1416 @@
+diff --git a/benchmarks/operators/norm/benchmark_qwen4_hc_combine_norm.py b/benchmarks/operators/norm/benchmark_qwen4_hc_combine_norm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9f9f35d20f6a6c5c49010f445e4928b3f78abb4
+--- /dev/null
++++ b/benchmarks/operators/norm/benchmark_qwen4_hc_combine_norm.py
+@@ -0,0 +1,138 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 RL-Kernel Contributors
++
++"""Measure eager QW4-12 forward and joint backward latency."""
++
++import argparse
++import json
++from contextlib import nullcontext
++from functools import partial
++from statistics import median
++from time import perf_counter
++
++import torch
++
++from rl_engine.backends.extension import _C, _EXT_AVAILABLE
++from rl_engine.models.qwen4.hc import _resolve_provider, hc_combine_norm
++
++
++def measure(call, synchronize, args, tokens):
++    for _ in range(args.warmup):
++        call()
++    synchronize()
++    elapsed = []
++    for _ in range(args.samples):
++        start = perf_counter()
++        for _ in range(args.iterations):
++            call()
++        synchronize()
++        elapsed.append((perf_counter() - start) * 1e6 / args.iterations)
++    throughput = [tokens * 1e6 / duration for duration in elapsed]
++    memory = None
++    if args.device == "cuda":
++        baseline = torch.cuda.memory_allocated()
++        torch.cuda.reset_peak_memory_stats()
++        result = call()
++        synchronize()
++        peak = torch.cuda.max_memory_allocated()
++        memory = {
++            "baseline_allocated_bytes": baseline,
++            "peak_allocated_bytes": peak,
++            "peak_extra_allocated_bytes": peak - baseline,
++            "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
++        }
++        del result
++    return {
++        "median_us": median(elapsed),
++        "samples_us": elapsed,
++        "median_tokens_per_s": median(throughput),
++        "samples_tokens_per_s": throughput,
++        "vram": memory,
++    }
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
++    parser.add_argument("--tokens", type=int, nargs="+", default=[1, 8, 32, 256, 1024])
++    parser.add_argument("--warmup", type=int, default=10)
++    parser.add_argument("--iterations", type=int, default=10)
++    parser.add_argument("--samples", type=int, default=7)
++    args = parser.parse_args()
++    if min(*args.tokens, args.warmup, args.iterations, args.samples) <= 0:
++        parser.error("tokens, warmup, iterations and samples must be positive")
++
++    gpu = args.device == "cuda"
++    if gpu and not torch.cuda.is_available():
++        parser.error("CUDA or ROCm device required")
++    stream = torch.cuda.Stream() if gpu else None
++    context = torch.cuda.stream(stream) if stream is not None else nullcontext()
++    providers = ("unfused", "fused") if gpu else ("unfused",)
++    extension_fold = (
++        gpu
++        and torch.version.hip is None
++        and _EXT_AVAILABLE
++        and hasattr(_C, "reduce_rows_fp32_left_fold")
++    )
++    generator = torch.Generator().manual_seed(923)
++    report = {
++        "device": str(torch.cuda.get_device_properties(0)) if gpu else "cpu",
++        "torch": torch.__version__,
++        "hip": torch.version.hip,
++        "cuda": torch.version.cuda,
++        "threads": torch.get_num_threads(),
++        "stream": "dedicated" if gpu else None,
++        "row_fold": "cuda_extension" if extension_fold else "torch_left_fold",
++        "extension_path": getattr(_C, "__file__", None) if extension_fold else None,
++        "timing": "synchronized eager wall clock; backward reuses a saved forward graph",
++        "memory": "PyTorch allocator peaks for one separate warmed call; backward includes saved graph",
++        "workload": {"streams": 4, "hidden": 2048, "data_dtype": "bf16", "alpha_dtype": "fp32"},
++        "warmup_calls": args.warmup,
++        "calls_per_sample": args.iterations,
++        "seed": 923,
++        "cases": [],
++    }
++
++    def synchronize():
++        if stream is not None:
++            stream.synchronize()
++
++    with context:
++        for index, tokens in enumerate(args.tokens):
++            residual = torch.randn(tokens, 4, 2048, generator=generator).bfloat16()
++            pending = torch.randn(tokens, 2048, generator=generator).bfloat16()
++            alpha = torch.rand(tokens, 4, generator=generator, dtype=torch.float32)
++            weight = (torch.randn(4, 2048, generator=generator) / 8).bfloat16()
++            inputs = tuple(
++                x.to(args.device).requires_grad_() for x in (residual, pending, alpha, weight)
++            )
++            cotangents = tuple(
++                torch.randn(residual.shape, generator=generator).bfloat16().to(args.device)
++                for _ in range(2)
++            )
++            for provider in providers[:: (-1 if index % 2 else 1)]:
++                selected = _resolve_provider(inputs[0], provider)
++                if gpu and selected != provider:
++                    raise RuntimeError(f"unexpected HC provider {selected!r}")
++
++                forward = partial(hc_combine_norm, *inputs, provider=provider)
++                forward_result = measure(forward, synchronize, args, tokens)
++                outputs = forward()
++                backward = partial(
++                    torch.autograd.grad, outputs, inputs, cotangents, retain_graph=True
++                )
++
++                report["cases"].append(
++                    {
++                        "tokens": tokens,
++                        "provider": selected,
++                        "forward": forward_result,
++                        "backward": measure(backward, synchronize, args, tokens),
++                    }
++                )
++                del backward, outputs
++    print(json.dumps(report, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/docs/.nav.yml b/docs/.nav.yml
+index 4b62cddc0c7f37ecfaf37b683133da8c3de34eca..b1ee2dc5873de8b265fe12aaca9cdfd23bb09d90 100644
+--- a/docs/.nav.yml
++++ b/docs/.nav.yml
+@@ -43,6 +43,7 @@ nav:
+       - operators/dsv4-mhc.md
+       - operators/dsv4-model.md
+       - operators/dsv4-logprob.md
++      - operators/qwen4-hc-combine-norm.md
+       - operators/final-logit-softcap.md
+   - Developer Guide:
+     - contributing/README.md
+diff --git a/docs/operators/README.md b/docs/operators/README.md
+index 956f05f0c490330c8569d862ee00ac4e2319962c..83948862a89407e6396435901be73d5dcb79c704 100644
+--- a/docs/operators/README.md
++++ b/docs/operators/README.md
+@@ -42,5 +42,6 @@ Every operator page should include:
+   - [DSv4 mHC](dsv4-mhc.md)
+   - [DSv4 Decoder Layer and Model](dsv4-model.md)
+   - [DSv4 Selected-Token Log-Probability](dsv4-logprob.md)
++- [Qwen4 HC Combine and Grouped RMSNorm](qwen4-hc-combine-norm.md)
+ - [Final Logit Softcap](final-logit-softcap.md)
+ - [Operator Doc Template](../contributing/operator-doc-template.md)
+diff --git a/docs/operators/qwen4-hc-combine-norm.md b/docs/operators/qwen4-hc-combine-norm.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..20774d9fc6fb6d57ca69aa7b51d8fc4764886af9
+--- /dev/null
++++ b/docs/operators/qwen4-hc-combine-norm.md
+@@ -0,0 +1,110 @@
++# Qwen4 HC Combine and Grouped RMSNorm
++
++QW4-12 applies a pending sublayer update to four residual streams and
++normalizes each stream before the next Qwen4 sublayer.
++
++```python
++from rl_engine.models.qwen4.hc import hc_combine_norm
++
++residual_next, normalized = hc_combine_norm(residual, pending, alpha, weight)
++```
++
++## Tensor and dispatch contract
++
++| Tensor | Shape | Dtype |
++| --- | --- | --- |
++| Residual `R` | `[T, 4, H]` | BF16 |
++| Pending update `u` | `[T, H]` | BF16 |
++| Gain `alpha` | `[T, 4]` | FP32 |
++| Raw norm weight `w` | `[4, H]` | BF16 or FP32 |
++| Updated residual `Rnext`, normalized output `N` | `[T, 4, H]` | BF16 |
++
++Inputs share a device. Packed column `s * H + h` follows checkpoint stream
++order. Strided inputs are supported. Passing `None` for both `u` and `alpha`
++selects norm-only. Empty inputs return empty outputs and zero local gradients.
++
++For nonempty H2048 inputs on CUDA (SM80+) and ROCm, dispatch uses Triton.
++The default `unfused` provider launches update and grouped norm separately.
++`fused` performs both in one launch after packing. Norm-only runs grouped
++norm directly. Other unfused inputs use PyTorch, with FP64 and
++`torch.nextafter` required for software FMA.
++
++Local validation covers CPU eager and CUDA SM86. H100 (SM90) and
++MI350X/MI355X (gfx950) await target qualification. Other eager devices and
++ROCm architectures are unverified.
++
++## Numerical contract
++
++```text
++Rnext = BF16_RNE(FMA_FP32(alpha, FP32(u), FP32(R)))
++x = FP32(Rnext)
++rstd = rsqrt(sum_H(x * x) / H + eps)
++N = BF16_RNE((x * rstd) * (1 + FP32(w)))
++```
++
++Each residual element has one FP32 FMA and one BF16 round-to-nearest-even
++cast. RMSNorm consumes that rounded value. Its statistics and affine
++arithmetic use FP32 and `eps=1e-6` by default. Each Triton path uses the same
++H2048 four-warp row reduction on a given backend, with implicit FP contraction
++disabled in forward. The CPU path uses software FP32 FMA rounding.
++The maintainer approved explicit FP32 FMA and a single BF16 residual store.
++Folded affine `(x * rstd) * (1 + FP32(w))` is the local QW4-12 contract.
++Report native affine drift separately, including expanded affine paths.
++[Maintainer decision](https://github.com/RL-Align/RL-Kernel/issues/923#issuecomment-7477406220)
++
++The local backward forms `D = FP32(dRnext) + RMSNorm_VJP_FP32(dN)` from the
++cotangents present. The RMSNorm VJP separates an input-parallel component
++from the affine-scaled cotangent in FP32. Its contribution retains the
++`eps * rstd * rstd` factor explicitly, and the remainder uses the fixed H-axis
++projection. The split avoids losing the small gradient for parallel cotangents.
++
++| Gradient | FP32 computation and final cast |
++| --- | --- |
++| `dR` | `D`, cast to BF16 |
++| `du` | Left-fold `D * alpha` in stream order, cast to BF16 |
++| `dalpha` | Sum `D * FP32(u)` over H with the selected backend's fixed row reduction, return FP32 |
++| `dw` | Left-fold `FP32(dN) * (x * rstd)` in input token order, cast to the weight dtype |
++
++CUDA can use the existing native left-fold extension. ROCm and
++extension-free CUDA use the ordered PyTorch fold.
++
++## Integration boundary
++
++The adapter consumes each pending update once, at the next combine+norm or
++at a standalone write-back flush. A flush feeds the next normalization in
++norm-only mode. QW4-13 can retain its packed `[T,4H]` raw-logit entry point.
++Decoder integration with #946 owns the flush sites, FP32 gain and gain VJP,
++shared reduction schedule, and PDL chain. Standalone write-back widens
++its BF16 cotangent to FP32. A split forward used for strict training needs
++the joint VJP to avoid rounding the combined cotangent through an
++intermediate BF16 gradient. [QW4-13](https://github.com/RL-Align/RL-Kernel/pull/946)
++
++Local `dw` is defined for one call. Chunked model backward can submit FP32
++row contributions with logical token keys to `CanonicalBackwardSession`
++before folding and casting. Cross-rank merging and coordination across
++backward lifetimes belong to model integration.
++
++## Validation
++
++```bash
++python -m pytest -q -o junit_family=xunit1 tests/models/qwen4/test_hc_combine_norm.py
++python -m benchmarks.operators.norm.benchmark_qwen4_hc_combine_norm --device cuda
++```
++
++The gate checks independent FMA and FP64 norm/VJP oracles, distinct
++fused/unfused launches, same-device byte parity, packing invariance, and
++canonical row aggregation.
++The H2048 GPU matrix requires byte equality for both outputs and all local
++gradients and exact residual agreement with the FMA oracle. An independent
++exact affine fixture distinguishes folded and expanded rounding for the fused,
++unfused, and norm-only paths. The QW4-12 H2048 FP64 accuracy limits
++(`rtol=8e-3, atol=1e-4`) retain the pre-qualification test thresholds for BF16
++rounding and FP32 reductions. The test module defines the accuracy thresholds.
++
++The shared Triton RMSNorm row helper retains the existing formula, layout
++and launch configuration for ordinary RMSNorm. The gate reruns its existing
++accuracy, repeat and layout regression tests.
++
++The benchmark reports synchronized eager latency, token throughput, and
++PyTorch allocator peaks. Forward compares the benefit of fusing update
++and norm. Both providers use the same joint backward implementation.
+diff --git a/rl_engine/backends/shared/triton/model_specific/qwen4/hc.py b/rl_engine/backends/shared/triton/model_specific/qwen4/hc.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..91963b613d98d4b2ac93af092f7c65ab5e1534f6
+--- /dev/null
++++ b/rl_engine/backends/shared/triton/model_specific/qwen4/hc.py
+@@ -0,0 +1,118 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 RL-Kernel Contributors
++
++"""Shared CUDA/ROCm kernels for Qwen4 grouped RMSNorm."""
++
++import torch
++import triton
++import triton.language as tl
++
++from rl_engine.backends.shared.triton.norm.rmsnorm import _rmsnorm_row
++
++
++def _pack(x):
++    # Triton reads storage directly, including for contiguous lazy negation views.
++    return x.contiguous().resolve_neg()
++
++
++@triton.jit
++def _hc_update_row(x, pending, alpha):
++    return tl.fma(alpha, pending, x).to(tl.bfloat16, fp_downcast_rounding="rtne")
++
++
++@triton.jit
++def _hc_update_kernel(R, U, ALPHA, NEXT, H: tl.constexpr):
++    row = tl.program_id(0).to(tl.int64)
++    cols = tl.arange(0, H)
++    offsets = row * H + cols
++    x = tl.load(R + offsets).to(tl.float32)
++    pending = tl.load(U + (row // 4) * H + cols).to(tl.float32)
++    alpha = tl.load(ALPHA + row)
++    tl.store(NEXT + offsets, _hc_update_row(x, pending, alpha))
++
++
++@triton.jit
++def _hc_combine_norm_kernel(
++    R, U, ALPHA, W, NEXT, NORM, RSTD, H: tl.constexpr, EPS: tl.constexpr, INJECT: tl.constexpr
++):
++    row = tl.program_id(0).to(tl.int64)
++    token, stream = row // 4, row % 4
++    cols = tl.arange(0, H)
++    offsets = row * H + cols
++    x = tl.load(R + offsets).to(tl.float32)
++    if INJECT:
++        pending = tl.load(U + token * H + cols).to(tl.float32)
++        alpha = tl.load(ALPHA + row)
++        updated = _hc_update_row(x, pending, alpha)
++        tl.store(NEXT + offsets, updated)
++        x = updated.to(tl.float32)
++    scale = 1.0 + tl.load(W + stream * H + cols).to(tl.float32)
++    y, rstd = _rmsnorm_row(x, scale, H, EPS)
++    tl.store(NORM + offsets, y)
++    tl.store(RSTD + row, rstd)
++
++
++@triton.jit
++def _hc_sum_hidden_kernel(X, OUT, H: tl.constexpr, MEAN: tl.constexpr):
++    row = tl.program_id(0).to(tl.int64)
++    cols = tl.arange(0, H)
++    total = tl.sum(tl.load(X + row * H + cols), axis=0)
++    if MEAN:
++        total = total / H
++    tl.store(OUT + row, total)
++
++
++def hc_reduce_hidden_triton(x, *, mean=False):
++    """Reduce FP32 rows in a tree independent of the token count."""
++    out = torch.empty((*x.shape[:-1], 1), device=x.device, dtype=torch.float32)
++    packed = _pack(x)
++    with torch.cuda.device(x.device):
++        _hc_sum_hidden_kernel[(out.numel(),)](packed, out, x.shape[-1], mean, num_warps=4)
++    return out
++
++
++def hc_update_triton(residual, pending, alpha):
++    """Launch the standalone H2048 update on packed stream-major rows."""
++    tokens, streams, hidden = residual.shape
++    residual = _pack(residual)
++    residual_next = torch.empty_like(residual)
++    with torch.cuda.device(residual.device):
++        _hc_update_kernel[(tokens * streams,)](
++            residual,
++            _pack(pending),
++            _pack(alpha),
++            residual_next,
++            hidden,
++            num_warps=4,
++            enable_fp_fusion=False,
++        )
++    return residual_next
++
++
++def hc_combine_norm_triton(residual, pending, alpha, weight, eps):
++    """Launch one program per (token, stream) with the H2048 row schedule."""
++    tokens, streams, hidden = residual.shape
++    residual_packed = _pack(residual)
++    residual_next = residual
++    if pending is not None:
++        pending = _pack(pending)
++        alpha = _pack(alpha)
++        residual_next = torch.empty_like(residual_packed)
++    normalized = torch.empty_like(residual_packed)
++    rstd = torch.empty((tokens, streams, 1), device=residual.device, dtype=torch.float32)
++    with torch.cuda.device(residual.device):
++        _hc_combine_norm_kernel[(tokens * streams,)](
++            residual_packed,
++            pending,
++            alpha,
++            _pack(weight),
++            residual_next,
++            normalized,
++            rstd,
++            hidden,
++            eps,
++            pending is not None,
++            num_warps=4,
++            enable_fp_fusion=False,
++        )
++    return residual_next, normalized, rstd
+diff --git a/rl_engine/backends/shared/triton/norm/rmsnorm.py b/rl_engine/backends/shared/triton/norm/rmsnorm.py
+index e851c94456dca12cdfa704d656acaec261275a27..923847312c5f4a5ac4e24fcda560dd06aa8f9233 100644
+--- a/rl_engine/backends/shared/triton/norm/rmsnorm.py
++++ b/rl_engine/backends/shared/triton/norm/rmsnorm.py
+@@ -13,6 +13,12 @@ from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
+ 
+ if _TRITON_AVAILABLE:
+ 
++    @triton.jit
++    def _rmsnorm_row(x, w, H: tl.constexpr, EPS: tl.constexpr):
++        ss = tl.sum(x * x, axis=0)
++        rstd = tl.rsqrt(ss / H + EPS)
++        return x * rstd * w, rstd
++
+     @triton.jit
+     def _rmsnorm_fwd_kernel(
+         X,
+@@ -31,9 +37,7 @@ if _TRITON_AVAILABLE:
+         x = tl.load(X + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+         w = tl.load(W + offs, mask=mask, other=0.0).to(tl.float32)
+ 
+-        ss = tl.sum(x * x, axis=0)
+-        rstd = tl.rsqrt(ss / H + EPS)
+-        y = x * rstd * w
++        y, rstd = _rmsnorm_row(x, w, H, EPS)
+ 
+         tl.store(Y + row * H + offs, y, mask=mask)
+         tl.store(RSTD + row, rstd)
+diff --git a/rl_engine/models/qwen4/hc.py b/rl_engine/models/qwen4/hc.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..87ff9fd07f12955f283ee2afe2ab901d85b6b4ab
+--- /dev/null
++++ b/rl_engine/models/qwen4/hc.py
+@@ -0,0 +1,188 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 RL-Kernel Contributors
++
++"""Qwen4 four-stream residual injection and grouped RMSNorm."""
++
++from typing import Literal
++
++import torch
++from torch.autograd.function import once_differentiable
++
++from rl_engine.kernels.ops.pytorch.mhc.dsv4_mhc import fma_f32
++from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
++
++
++def _reduce_hidden_torch(x: torch.Tensor, *, mean: bool = False) -> torch.Tensor:
++    if mean:
++        return x.mean(dim=-1, keepdim=True)
++    return x.sum(dim=-1, keepdim=True)
++
++
++def _residual_update(residual, pending, alpha, *, use_triton):
++    """Apply the shared update to validated [T, 4, H] streams."""
++    if residual.shape[0] == 0:
++        return torch.empty_like(residual)
++    if use_triton:
++        from rl_engine.backends.shared.triton.model_specific.qwen4.hc import hc_update_triton
++
++        return hc_update_triton(residual, pending, alpha)
++    return fma_f32(alpha[..., None], pending[:, None, :].float(), residual.float()).bfloat16()
++
++
++def _residual_update_vjp(d, pending, alpha, reduce_hidden):
++    """Apply the local update VJP after the caller forms its FP32 cotangent."""
++    dpending = reduce_rows_fp32((d * alpha[..., None]).transpose(0, 1))
++    dalpha = reduce_hidden(d * pending[:, None, :].float()).squeeze(-1)
++    return d.bfloat16(), dpending.to(pending.dtype), dalpha
++
++
++def _resolve_provider(residual: torch.Tensor, provider: str) -> str:
++    if provider not in ("unfused", "fused"):
++        raise ValueError("provider must be 'unfused' or 'fused'")
++    if residual.device.type != "cuda" or residual.shape[-1] != 2048:
++        if provider == "fused":
++            raise ValueError("fused HC requires CUDA or ROCm with H=2048")
++        return "torch"
++    if residual.shape[0]:
++        from rl_engine.backends.shared.triton.norm.rmsnorm import _TRITON_AVAILABLE
++
++        if not _TRITON_AVAILABLE:
++            raise RuntimeError("H=2048 GPU HC requires Triton")
++        if torch.version.hip is None and torch.cuda.get_device_capability(residual.device)[0] < 8:
++            raise RuntimeError("H=2048 CUDA HC requires SM80 or later for BF16")
++    return provider
++
++
++def hc_combine_norm(
++    residual: torch.Tensor,
++    pending: torch.Tensor | None,
++    alpha: torch.Tensor | None,
++    weight: torch.Tensor,
++    *,
++    eps: float = 1e-6,
++    provider: Literal["unfused", "fused"] = "unfused",
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Return two BF16 [T, 4, H] tensors in checkpoint stream order.
++
++    Residual [T, 4, H] and pending [T, H] are BF16. Alpha [T, 4] is FP32 and
++    weight [4, H] is a BF16 or FP32 raw offset. Pass None for both pending
++    and alpha to normalize the original residual. Strided inputs and T=0
++    are supported. Qwen4 uses H=2048.
++
++    For nonempty H=2048 inputs on CUDA SM80+ and ROCm, both providers
++    require Triton and use the same Triton norm and VJP reductions.
++    The fused provider combines injection and norm in a single Triton kernel
++    after input packing. The unfused provider launches a separate Triton
++    update at H=2048 on CUDA/ROCm. Other shapes and devices use the PyTorch
++    software FP32 FMA and PyTorch norm and VJP. Injection on this path
++    requires FP64 and nextafter support.
++
++    Byte parity has been measured on CUDA SM86. H100 and gfx950 qualification
++    are pending.
++
++    In the local VJP, casts have identity derivatives. The two cotangents
++    join in FP32 before the input gradients are cast to their input dtypes.
++    """
++    if residual.ndim != 3 or residual.shape[1] != 4 or residual.shape[2] == 0:
++        raise ValueError("residual must have shape [T, 4, H] with H > 0")
++    tokens, _, hidden = residual.shape
++    if residual.dtype != torch.bfloat16:
++        raise TypeError("residual must be BF16")
++    if weight.shape != (4, hidden) or weight.dtype not in (torch.bfloat16, torch.float32):
++        raise ValueError("weight must be BF16 or FP32 with shape [4, H]")
++    if (pending is None) != (alpha is None):
++        raise ValueError("pending and alpha must be passed together")
++    if pending is not None and alpha is not None:
++        if pending.shape != (tokens, hidden) or pending.dtype != torch.bfloat16:
++            raise ValueError("pending must be BF16 with shape [T, H]")
++        if alpha.shape != (tokens, 4) or alpha.dtype != torch.float32:
++            raise ValueError("alpha must be FP32 with shape [T, 4]")
++    if any(x is not None and x.device != residual.device for x in (pending, alpha, weight)):
++        raise ValueError("all inputs must be on the same device")
++    selected_provider = _resolve_provider(residual, provider)
++    return _HCCombineNorm.apply(residual, pending, alpha, weight, eps, selected_provider)
++
++
++class _HCCombineNorm(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, residual, pending, alpha, weight, eps, provider):
++        ctx.set_materialize_grads(False)
++        ctx.eps = eps
++        if residual.shape[0] == 0:
++            ctx.save_for_backward(None, None, pending, alpha, weight)
++            residual_next = residual if pending is None else torch.empty_like(residual)
++            return residual_next, torch.empty_like(residual)
++
++        residual_next = residual
++        if pending is not None and provider != "fused":
++            residual_next = _residual_update(
++                residual, pending, alpha, use_triton=provider == "unfused"
++            )
++
++        if provider != "torch":
++            from rl_engine.backends.shared.triton.model_specific.qwen4.hc import (
++                hc_combine_norm_triton,
++                hc_reduce_hidden_triton,
++            )
++
++            ctx.reduce_hidden = hc_reduce_hidden_triton
++            fuse_injection = provider == "fused"
++            residual_next, normalized, rstd = hc_combine_norm_triton(
++                residual_next,
++                pending if fuse_injection else None,
++                alpha if fuse_injection else None,
++                weight,
++                eps,
++            )
++        else:
++            ctx.reduce_hidden = _reduce_hidden_torch
++            x = residual_next.float()
++            rstd = (x.square().mean(dim=-1, keepdim=True) + eps).rsqrt()
++            normalized = ((x * rstd) * (1.0 + weight.float())).bfloat16()
++        ctx.save_for_backward(residual_next, rstd, pending, alpha, weight)
++        return residual_next, normalized
++
++    @staticmethod
++    @once_differentiable
++    def backward(ctx, grad_next, grad_norm):
++        residual_next, rstd, pending, alpha, weight = ctx.saved_tensors
++        if grad_next is None and grad_norm is None:
++            return None, None, None, None, None, None
++        if residual_next is None:
++            return (
++                grad_next if grad_next is not None else grad_norm,
++                torch.zeros_like(pending) if pending is not None else None,
++                torch.zeros_like(alpha) if alpha is not None else None,
++                torch.zeros_like(weight),
++                None,
++                None,
++            )
++
++        reduce_hidden = ctx.reduce_hidden
++        dresidual = grad_next.float() if grad_next is not None else None
++        dweight = torch.zeros_like(weight) if grad_norm is None else None
++        if grad_norm is not None:
++            x = residual_next.float()
++            rms_scaled = x * rstd
++            grad_norm = grad_norm.float()
++            scaled = grad_norm * (1.0 + weight.float())
++
++            # Pull out the parallel component so its small epsilon term survives.
++            projection = reduce_hidden(scaled * rms_scaled, mean=True)
++            coefficient = projection * rstd
++            # A 16-bit significand times the widened BF16 input fits exactly in FP32.
++            coefficient = (coefficient.view(torch.int32) & ~0xFF).view(torch.float32)
++            parallel = coefficient * x
++            remainder = scaled - parallel
++            remainder_projection = reduce_hidden(remainder * rms_scaled, mean=True)
++            eps_fraction = (ctx.eps * rstd) * rstd
++            norm_vjp = (
++                (remainder - rms_scaled * remainder_projection) + parallel * eps_fraction
++            ) * rstd
++            dresidual = norm_vjp if dresidual is None else dresidual + norm_vjp
++            dweight = reduce_rows_fp32(grad_norm * rms_scaled).to(weight.dtype)
++
++        if pending is not None:
++            dr, du, dalpha = _residual_update_vjp(dresidual, pending, alpha, reduce_hidden)
++            return dr, du, dalpha, dweight, None, None
++        return dresidual.bfloat16(), None, None, dweight, None, None
+diff --git a/tests/helpers/qwen4_hc_golden.py b/tests/helpers/qwen4_hc_golden.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ac01e44eaa1290af2201df63da929990f023745
+--- /dev/null
++++ b/tests/helpers/qwen4_hc_golden.py
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 RL-Kernel Contributors
++
++"""Independent CPU oracle for HC values and local VJPs.
++
++Combine uses the C library's fmaf before the BF16 store.
++RMSNorm and the local Jacobian use FP64 for error comparisons. Exact FP32 affine
++rounding and ordered FP32 gradient reductions need their own witnesses.
++"""
++
++import ctypes
++from ctypes.util import find_library
++from functools import lru_cache
++
++import torch
++import torch.nn.functional as F
++
++
++@lru_cache(maxsize=1)
++def _libm_fmaf():
++    fmaf = ctypes.CDLL(find_library("m")).fmaf
++    fmaf.argtypes = (ctypes.c_float, ctypes.c_float, ctypes.c_float)
++    fmaf.restype = ctypes.c_float
++    return fmaf
++
++
++def residual_fma_golden(residual, pending, alpha):
++    """Independently evaluate FMA_FP32 and convert each result to BF16 on CPU."""
++    alpha, pending, residual = torch.broadcast_tensors(
++        alpha.detach().cpu()[..., None],
++        pending.detach().cpu()[:, None, :],
++        residual.detach().cpu(),
++    )
++    fmaf = _libm_fmaf()
++    values = [
++        fmaf(a, u, r)
++        for a, u, r in zip(
++            alpha.flatten().tolist(),
++            pending.flatten().tolist(),
++            residual.flatten().tolist(),
++            strict=True,
++        )
++    ]
++    return torch.tensor(values, dtype=torch.float32).reshape(residual.shape).bfloat16()
++
++
++class _RoundedForward(torch.autograd.Function):
++    """Evaluate at rounded values and differentiate the FP64 expression."""
++
++    @staticmethod
++    def forward(ctx, rounded, smooth):
++        return rounded
++
++    @staticmethod
++    def backward(ctx, grad_output):
++        return None, grad_output
++
++
++def hc_golden(residual, pending, alpha, weight, *, eps=1e-6, grad_next=None, grad_norm=None):
++    """Return detached BF16 residual, FP64 normalized values, and FP64 input VJPs."""
++    residual, pending, alpha, weight = [
++        x.detach().cpu().double().requires_grad_() if x is not None else None
++        for x in (residual, pending, alpha, weight)
++    ]
++    rounded = residual.detach().bfloat16()
++    x = residual
++    if pending is not None:
++        injected = torch.einsum("ts,th->tsh", alpha, pending)
++        rounded = residual_fma_golden(residual, pending, alpha)
++        smooth = residual + injected
++        x = _RoundedForward.apply(rounded.double(), smooth)
++    normalized = F.rms_norm(x, (x.shape[-1],), eps=eps) * (1 + weight)
++    grads = None
++    outputs, cotangents = [], []
++    for value, cotangent in ((x, grad_next), (normalized, grad_norm)):
++        if cotangent is not None:
++            outputs.append(value)
++            # Match the public BF16 outputs before entering the FP64 Jacobian.
++            cotangents.append(cotangent.detach().cpu().bfloat16().double())
++    if outputs:
++        inputs = [item for item in (residual, pending, alpha, weight) if item is not None]
++        grads = torch.autograd.grad(
++            outputs, inputs, cotangents, allow_unused=True, materialize_grads=True
++        )
++    return rounded, normalized.detach(), grads
+diff --git a/tests/models/qwen4/__init__.py b/tests/models/qwen4/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..86cf4c9daa542022bca4e292bd0806a3db8167b5
+--- /dev/null
++++ b/tests/models/qwen4/__init__.py
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 RL-Kernel Contributors
+diff --git a/tests/models/qwen4/test_hc_combine_norm.py b/tests/models/qwen4/test_hc_combine_norm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d55b67ff679902e2fb9e51176b5edfb97d579cd
+--- /dev/null
++++ b/tests/models/qwen4/test_hc_combine_norm.py
+@@ -0,0 +1,682 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 RL-Kernel Contributors
++
++import pytest
++import torch
++
++from rl_engine.backends.shared.triton.norm.rmsnorm import _TRITON_AVAILABLE
++from rl_engine.models.qwen4 import hc
++from rl_engine.models.qwen4.hc import hc_combine_norm
++from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
++from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
++from tests.helpers.qwen4_hc_golden import hc_golden, residual_fma_golden
++
++# QW4-12 local FP64-oracle tolerances from the pre-qualification matrix.
++# The H2048 gate allows BF16 rounding error and FP32 reduction error on both providers.
++_H2048_RTOL = 8e-3
++_H2048_ACCURACY = {"rtol": _H2048_RTOL, "atol": 1e-4}
++_SMALL_NORM_ACCURACY = {"rtol": 4e-3, "atol": 0}
++_SMALL_VJP_ACCURACY = {"rtol": 1e-6, "atol": 1e-7}
++_H2048_ROUNDED_NORM_ACCURACY = {"rtol": _H2048_RTOL, "atol": 0}
++_H2048_CAST_VJP_ACCURACY = {"rtol": _H2048_RTOL, "atol": 1e-6}
++
++requires_hc_triton = pytest.mark.skipif(
++    not (
++        _TRITON_AVAILABLE
++        and torch.cuda.is_available()
++        and (torch.version.hip is not None or torch.cuda.get_device_capability()[0] >= 8)
++    ),
++    reason="requires Triton on CUDA SM80+ or ROCm",
++)
++hc_providers = pytest.mark.parametrize(
++    ("device", "provider"),
++    [
++        pytest.param("cpu", "unfused", id="cpu"),
++        pytest.param("cuda", "unfused", marks=requires_hc_triton, id="gpu-unfused"),
++        pytest.param("cuda", "fused", marks=requires_hc_triton, id="gpu-fused"),
++    ],
++)
++
++
++def test_fused_provider_requires_a_gpu():
++    residual = torch.zeros((1, 4, 2048), dtype=torch.bfloat16)
++    weight = torch.zeros((4, 2048))
++    with pytest.raises(ValueError, match="fused HC requires CUDA or ROCm"):
++        hc_combine_norm(residual, None, None, weight, provider="fused")
++
++
++@requires_hc_triton
++def test_hc_launches_distinct_injection_paths(monkeypatch):
++    from rl_engine.backends.shared.triton.model_specific.qwen4 import hc as triton_hc
++
++    launches = []
++
++    class RecordLaunch:
++        def __init__(self, kernel, name):
++            self.kernel = kernel
++            self.name = name
++
++        def __getitem__(self, grid):
++            launch = self.kernel[grid]
++
++            def run(*args, **kwargs):
++                launches.append((self.name, args[-1] if self.name == "combine_norm" else None))
++                return launch(*args, **kwargs)
++
++            return run
++
++    monkeypatch.setattr(
++        triton_hc, "_hc_update_kernel", RecordLaunch(triton_hc._hc_update_kernel, "update")
++    )
++    monkeypatch.setattr(
++        triton_hc,
++        "_hc_combine_norm_kernel",
++        RecordLaunch(triton_hc._hc_combine_norm_kernel, "combine_norm"),
++    )
++    residual = torch.ones((1, 4, 2048), dtype=torch.bfloat16, device="cuda")
++    pending = torch.ones((1, 2048), dtype=torch.bfloat16, device="cuda")
++    alpha = torch.ones((1, 4), device="cuda")
++    weight = torch.zeros((4, 2048), device="cuda")
++
++    hc_combine_norm(residual, pending, alpha, weight, provider="unfused")
++    assert launches == [("update", None), ("combine_norm", False)]
++    launches.clear()
++
++    hc_combine_norm(residual, pending, alpha, weight, provider="fused")
++    assert launches == [("combine_norm", True)]
++
++
++@requires_hc_triton
++@pytest.mark.parametrize("provider", ["unfused", "fused"])
++def test_hc_vjp_reuses_forward_reduction(provider, monkeypatch):
++    generator = torch.Generator(device="cuda").manual_seed(923)
++    residual = torch.randn((1, 4, 2048), generator=generator, device="cuda").bfloat16()
++    pending = residual[:, 0].contiguous()
++    alpha = torch.ones((1, 4), device="cuda", requires_grad=True)
++    weight = torch.zeros((4, 2048), device="cuda")
++    _, normalized = hc_combine_norm(residual, pending, alpha, weight, provider=provider)
++    (expected,) = torch.autograd.grad(normalized.sum(), alpha, retain_graph=True)
++
++    def fail_provider_probe(*args):
++        pytest.fail("backward probed the forward provider again")
++
++    is_cuda = torch.Tensor.is_cuda
++
++    def is_cuda_without_hc_rows(tensor):
++        # Catch a device recheck on the intermediate H-axis reduction inputs.
++        return tensor.shape != residual.shape and is_cuda.__get__(tensor)
++
++    monkeypatch.setattr(hc, "_resolve_provider", fail_provider_probe)
++    monkeypatch.setattr(torch.Tensor, "is_cuda", property(is_cuda_without_hc_rows))
++    (actual,) = torch.autograd.grad(normalized.sum(), alpha)
++    assert torch.equal(_bytes(actual), _bytes(expected))
++
++
++def test_combine_cast_and_stream_order():
++    residual = torch.tensor([-0.5625, -0.5, 1.0, -1.0], dtype=torch.bfloat16)
++    residual = residual.view(1, 4, 1).expand(1, 4, 2048).clone()
++    pending = torch.full((1, 2048), -0.5703125, dtype=torch.bfloat16)
++    alpha = torch.tensor([[0.6484375, 0.25, 0.5, 0.75]], dtype=torch.float32)
++    weight = torch.tensor([0.0, 0.25, -0.5, 0.5], dtype=torch.bfloat16)
++    weight = weight[:, None].expand(4, 2048)
++
++    next_residual, normalized = hc_combine_norm(residual, pending, alpha, weight)
++    expected_residual = torch.tensor(
++        [-0.93359375, -0.640625, 0.71484375, -1.4296875], dtype=torch.bfloat16
++    )
++    expected_normalized = torch.tensor([-1.0, -1.25, 0.5, -1.5], dtype=torch.bfloat16)
++    torch.testing.assert_close(
++        next_residual, expected_residual.view(1, 4, 1).expand_as(residual), rtol=0, atol=0
++    )
++    torch.testing.assert_close(
++        normalized, expected_normalized.view(1, 4, 1).expand_as(residual), rtol=0, atol=0
++    )
++    assert residual[0, 0, 0].item() == -0.5625
++    staged = residual + (alpha[..., None] * pending[:, None]).bfloat16()
++    assert staged[0, 0, 0].item() == -0.9296875
++
++
++def test_hc_golden_preserves_injected_negative_zero():
++    residual = torch.full((1, 4, 1), -0.0, dtype=torch.bfloat16)
++    pending = torch.full((1, 1), -0.0, dtype=torch.bfloat16)
++    alpha = torch.ones(1, 4, dtype=torch.float32)
++    weight = torch.zeros(4, 1, dtype=torch.float32)
++    negative_zero_bits = torch.full(residual.shape, -32768, dtype=torch.int16)
++
++    actual = hc_combine_norm(residual, pending, alpha, weight)
++    expected_next, expected_norm, _ = hc_golden(residual, pending, alpha, weight)
++
++    for output in (*actual, expected_next, expected_norm.bfloat16()):
++        torch.testing.assert_close(output.view(torch.int16), negative_zero_bits, rtol=0, atol=0)
++
++
++def test_hc_golden_respects_output_cotangent_dtype():
++    residual = torch.ones(1, 4, 2, dtype=torch.bfloat16)
++    weight = torch.zeros(4, 2, dtype=torch.float32, requires_grad=True)
++    grad_norm = torch.full(residual.shape, 1.001, dtype=torch.float32)
++
++    _, normalized = hc_combine_norm(residual, None, None, weight, eps=1.0)
++    (dw,) = torch.autograd.grad(normalized, weight, grad_norm)
++    _, _, expected_grads = hc_golden(residual, None, None, weight, eps=1.0, grad_norm=grad_norm)
++
++    expected_dw = torch.full_like(weight, 0.7071067811865475)
++    torch.testing.assert_close(dw, expected_dw)
++    torch.testing.assert_close(expected_grads[-1].float(), expected_dw)
++
++
++@pytest.mark.parametrize(
++    "outputs", [(0,), (1,), (0, 1)], ids=["residual_only", "norm_only", "both"]
++)
++def test_hc_combine_norm_local_vjp(outputs):
++    residual = torch.tensor(
++        [
++            [[-0.5625, 0.5, 0.25], [0.25, 0.75, -1], [-1, 1, 0], [0.5, -0.25, 2]],
++            [[0, -1, 1], [2, -1, 0.5], [0.5, 0.25, 1], [1, -1, -0.25]],
++        ],
++        dtype=torch.bfloat16,
++    )
++    pending = torch.tensor([[-0.5703125, 0.5, -1], [0.25, 0.5, 0.75]], dtype=torch.bfloat16)
++    alpha = torch.tensor(
++        [[0.6484375, 0.25, 0.5009765625, 0.75], [0.75, 0.125, 0.5, 0.25]], dtype=torch.float32
++    )
++    weight = torch.arange(12, dtype=torch.float32).reshape(4, 3) / 16 - 0.25
++    grad_next = torch.arange(1, 25, dtype=torch.bfloat16).reshape_as(residual) / 16
++    grad_norm = grad_next.flip((0, 1)) - 0.5
++    cotangents = grad_next, grad_norm
++    expected_next, expected_norm, expected_grads = hc_golden(
++        residual,
++        pending,
++        alpha,
++        weight,
++        grad_next=grad_next if 0 in outputs else None,
++        grad_norm=grad_norm if 1 in outputs else None,
++    )
++    inputs = tuple(x.requires_grad_() for x in (residual, pending, alpha, weight))
++    actual = hc_combine_norm(*inputs)
++    grads = torch.autograd.grad(
++        tuple(actual[i] for i in outputs),
++        inputs,
++        tuple(cotangents[i] for i in outputs),
++    )
++    torch.testing.assert_close(actual[0], expected_next, rtol=0, atol=0)
++    torch.testing.assert_close(actual[1].double(), expected_norm, **_SMALL_NORM_ACCURACY)
++    for grad, expected in zip(grads, expected_grads, strict=True):
++        torch.testing.assert_close(grad, expected.to(grad.dtype), **_SMALL_VJP_ACCURACY)
++
++
++def test_local_vjp_merges_cotangents_before_bf16_rounding():
++    residual = torch.zeros(1, 4, 1, dtype=torch.bfloat16).requires_grad_()
++    weight = torch.full((4, 1), 2**-8, dtype=torch.float32)
++    outputs = hc_combine_norm(residual, None, None, weight, eps=1.0)
++    (grad,) = torch.autograd.grad(
++        outputs, residual, (-torch.ones_like(residual), torch.ones_like(residual))
++    )
++    torch.testing.assert_close(grad, torch.full_like(residual, 2**-8), rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("hidden", [1, 2048])
++def test_local_vjp_preserves_epsilon_term_for_constant_rows(hidden):
++    residual = torch.full((1, 4, hidden), 8.0, dtype=torch.bfloat16)
++    residual[:, 0] = 0
++    residual.requires_grad_()
++    weight = torch.zeros((4, hidden), dtype=torch.float32)
++    grad_norm = torch.full_like(residual, 1024.0)
++    grad_norm[:, 0, 0] = 2**-20
++
++    _, normalized = hc_combine_norm(residual, None, None, weight)
++    (grad,) = torch.autograd.grad(normalized, residual, grad_norm)
++    _, _, (expected, _) = hc_golden(residual, None, None, weight, grad_norm=grad_norm)
++
++    torch.testing.assert_close(grad, expected.bfloat16(), rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_hc_triton)])
++@pytest.mark.parametrize(
++    ("level", "upstream"), [(1.0, 1.0), (2.0**53, 2.0**70)], ids=["unit", "large"]
++)
++def test_local_vjp_nearly_constant_rows(device, level, upstream):
++    residual = torch.full((1, 4, 2048), level - 1, dtype=torch.bfloat16, device=device)
++    residual[..., 0] = level * (1 + 2**-7) - 1
++    pending = torch.ones((1, 2048), dtype=torch.bfloat16, device=device)
++    alpha = torch.ones((1, 4), dtype=torch.float32, device=device)
++    weight = torch.zeros((4, 2048), dtype=torch.float32, device=device)
++    grad_norm = torch.full_like(residual, upstream)
++    inputs = tuple(x.requires_grad_() for x in (residual, pending, alpha, weight))
++    expected_next, expected_norm, expected_grads = hc_golden(*inputs, grad_norm=grad_norm)
++
++    providers = ("unfused", "fused") if device == "cuda" else ("unfused",)
++    results = []
++    for provider in providers:
++        residual_next, normalized = hc_combine_norm(*inputs, provider=provider)
++        grads = torch.autograd.grad(normalized, inputs, grad_norm)
++        torch.testing.assert_close(residual_next.cpu(), expected_next, rtol=0, atol=0)
++        torch.testing.assert_close(normalized.cpu().double(), expected_norm, **_H2048_ACCURACY)
++        for grad, expected in zip(grads, expected_grads, strict=True):
++            torch.testing.assert_close(grad.cpu().double(), expected, **_H2048_ACCURACY)
++        results.append((residual_next, normalized, *grads))
++
++    if len(results) == 2:
++        for unfused, fused in zip(*results, strict=True):
++            assert torch.equal(_bytes(unfused), _bytes(fused))
++
++
++@hc_providers
++@pytest.mark.parametrize(
++    ("row", "gain"),
++    [((-1, 1), 1024), ((1, 2), 16384), (None, 16384)],
++    ids=["mixed_sign", "positive", "random"],
++)
++def test_local_vjp_preserves_epsilon_for_parallel_cotangents(device, provider, row, gain):
++    if row is None:
++        generator = torch.Generator().manual_seed(923)
++        residual = torch.randn((1, 4, 2048), generator=generator).bfloat16().to(device)
++    else:
++        residual = torch.tensor(row, device=device, dtype=torch.bfloat16).repeat(1, 4, 1024)
++    residual.requires_grad_()
++    grad_norm = residual.detach() * gain
++    weight = torch.zeros(4, 2048, device=device)
++    _, normalized = hc_combine_norm(residual, None, None, weight, provider=provider)
++    (grad,) = torch.autograd.grad(normalized, residual, grad_norm)
++    _, _, (golden, _) = hc_golden(residual, None, None, weight, grad_norm=grad_norm)
++    torch.testing.assert_close(grad.cpu().double(), golden, **_H2048_ACCURACY)
++
++
++def test_local_vjp_folds_pending_grad_in_stream_order():
++    residual = torch.zeros(1, 4, 1, dtype=torch.bfloat16)
++    pending = torch.zeros(1, 1, dtype=torch.bfloat16, requires_grad=True)
++    alpha = torch.ones(1, 4, dtype=torch.float32)
++    weight = torch.zeros(4, 1, dtype=torch.float32)
++    residual_next, _ = hc_combine_norm(residual, pending, alpha, weight)
++    cotangent = torch.tensor([1e8, 1, -1e8, 1], dtype=torch.bfloat16).view_as(residual)
++    (du,) = torch.autograd.grad(residual_next, pending, cotangent)
++    torch.testing.assert_close(du, torch.ones_like(pending), rtol=0, atol=0)
++
++
++def test_combine_keeps_fp32_alpha_and_fuses_multiply_add():
++    residual = torch.tensor([-1.0, -1.5, 0.0, 1.0], dtype=torch.bfloat16)
++    residual = residual.view(1, 4, 1).expand(1, 4, 2048)
++    pending = torch.full((1, 2048), 1.5, dtype=torch.bfloat16)
++    alpha = torch.tensor([[0.671875 + 2**-12, 1.0 + 2**-23, 0.0, 1.0]], dtype=torch.float32)
++    weight = torch.zeros(4, 2048, dtype=torch.float32)
++    residual_next, _ = hc_combine_norm(residual, pending, alpha, weight)
++    expected = torch.tensor([0.0081787109375, 3 * 2**-24, 0, 2.5], dtype=torch.bfloat16)
++    torch.testing.assert_close(
++        residual_next, expected.view(1, 4, 1).expand_as(residual), rtol=0, atol=0
++    )
++    separate = (residual.float() + alpha[..., None] * pending[:, None].float()).bfloat16()
++    assert separate[0, 1, 0].item() == 2**-22
++
++
++@hc_providers
++def test_shared_residual_update(device, provider, record_property):
++    residual = torch.zeros((2, 4, 2048), dtype=torch.bfloat16, device=device)
++    residual[0, :, 0] = -2.328125
++    residual[0, 1, 1] = -0.5625
++    residual[1, 0, 2] = 2**-80
++    pending = torch.ones((2, 2048), dtype=torch.bfloat16, device=device)
++    pending[0, 0] = 1.9609375
++    pending[0, 1] = -0.5703125
++    pending[1, 2] = 1.5
++    alpha = torch.tensor(
++        [[1.1872185468673706, 0.6484375, 0.5, 1.0], [1.0130208730697632, 1.0, 0.25, 0.75]],
++        dtype=torch.float32,
++        device=device,
++    )
++    weight = torch.zeros((4, 2048), device=device)
++    expected = residual_fma_golden(residual, pending, alpha)
++    assert expected[0, 0, 0].item() == -6.3419342041015625e-05
++    assert expected[0, 1, 1].item() == -0.93359375
++    assert expected[1, 0, 2].item() == 1.5234375
++
++    x, u, a = residual.float(), pending[:, None].float(), alpha[..., None]
++    separate = (x + a * u).bfloat16()
++    staged = residual + (a * u).bfloat16()
++    assert separate[0, 0, 0].item() == -6.389617919921875e-05
++    assert staged[0, 1, 1].item() == -0.9296875
++    rounded_via_fp64 = a[1, 0, 0].double() * u[1, 0, 2].double() + x[1, 0, 2].double()
++    assert rounded_via_fp64.float().bfloat16().item() == 1.515625
++    native = torch.addcmul(x, a, u).bfloat16().cpu()
++    record_property(
++        "native_addcmul_byte_mismatches", (_bytes(native) != _bytes(expected)).sum().item()
++    )
++    record_property("native_addcmul_cancellation", native[0, 0, 0].item())
++
++    standalone = hc._residual_update(residual, pending, alpha, use_triton=device == "cuda")
++    inputs = tuple(t.requires_grad_() for t in (residual, pending, alpha))
++    updated, normalized = hc_combine_norm(*inputs, weight, provider=provider)
++    _, norm_only = hc_combine_norm(standalone, None, None, weight, provider=provider)
++    assert torch.equal(_bytes(standalone.cpu()), _bytes(expected))
++    assert torch.equal(_bytes(updated), _bytes(standalone))
++    assert torch.equal(_bytes(normalized), _bytes(norm_only))
++
++    grad = torch.zeros_like(updated)
++    grad[0, :, :2] = torch.tensor([[1, 2], [-2, 1], [1, -1], [2, 2]], device=device)
++    grad[1, :, 1] = 1
++    reducer = hc._reduce_hidden_torch
++    if device == "cuda":
++        from rl_engine.backends.shared.triton.model_specific.qwen4.hc import hc_reduce_hidden_triton
++
++        reducer = hc_reduce_hidden_triton
++    standalone_grads = hc._residual_update_vjp(grad.float(), pending, alpha, reducer)
++    combine_grads = torch.autograd.grad(updated, inputs, grad)
++    _, _, expected_grads = hc_golden(*inputs, weight, grad_next=grad)
++    for standalone_grad, combine_grad, golden_grad in zip(
++        standalone_grads, combine_grads, expected_grads[:3], strict=True
++    ):
++        assert torch.equal(_bytes(standalone_grad), _bytes(combine_grad))
++        torch.testing.assert_close(
++            standalone_grad.cpu(), golden_grad.to(standalone_grad.dtype), rtol=0, atol=0
++        )
++
++
++@hc_providers
++def test_h2048_joint_vjp_and_split_cotangent_boundary(device, provider):
++    residual = torch.ones((1, 4, 2048), dtype=torch.bfloat16, device=device)
++    residual[..., 0] = 0
++    pending = torch.zeros((1, 2048), dtype=torch.bfloat16, device=device)
++    pending[..., 0] = 1
++    alpha = torch.ones((1, 4), device=device)
++    weight = torch.zeros((4, 2048), device=device)
++    inputs = tuple(x.requires_grad_() for x in (residual, pending, alpha, weight))
++    grad_next, grad_norm = torch.zeros_like(residual), torch.zeros_like(residual)
++    grad_next[0, 0, 0], grad_next[0, 1, 0] = 1, -1
++    grad_norm[0, 0, 0] = 0.003
++
++    updated, normalized = hc_combine_norm(*inputs, provider=provider)
++    joint = torch.autograd.grad(
++        (updated, normalized), inputs, (grad_next, grad_norm), retain_graph=True
++    )
++    _, split_norm = hc_combine_norm(updated, None, None, weight, provider=provider)
++    split = torch.autograd.grad((updated, split_norm), inputs, (grad_next, grad_norm))
++    assert joint[1][0, 0].item() == 0.0030059814453125
++    assert joint[2][0, 0].item() == 1.003004550933838
++    assert split[1][0, 0].item() == 0
++    assert split[2][0, 0].item() == 1
++
++
++@hc_providers
++@pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
++def test_h2048_canonical_dw_recovers_whole_batch(device, provider, weight_dtype, record_property):
++    residual = torch.ones((4, 4, 2048), dtype=torch.bfloat16, device=device)
++    pending = torch.zeros((4, 2048), dtype=torch.bfloat16, device=device)
++    alpha = torch.ones((4, 4), device=device)
++    weight = torch.zeros((4, 2048), dtype=weight_dtype, device=device, requires_grad=True)
++    grad_norm = torch.tensor([2**27, 1, -(2**27), 1], dtype=torch.bfloat16, device=device)
++    grad_norm = grad_norm[:, None, None].expand_as(residual)
++    keys = torch.stack(
++        (torch.zeros(4, device=device, dtype=torch.long), torch.arange(4, device=device)), dim=1
++    )
++
++    def run(index):
++        _, norm = hc_combine_norm(
++            residual[index], pending[index], alpha[index], weight, provider=provider
++        )
++        rounded, rstd, *_ = norm.grad_fn.saved_tensors
++        rows = grad_norm[index].float() * (rounded.float() * rstd)
++        (dw,) = torch.autograd.grad(norm, weight, grad_norm[index])
++        return dw, rows
++
++    def finish(rows):
++        return reduce_rows_fp32(rows.view(-1, 4, 2048)).to(weight_dtype)
++
++    whole, _ = run(slice(None))
++    with canonical_backward_session() as session:
++        chunks = (slice(2, 4), slice(0, 2))
++        slots = [session.register("norm.weight", keys[index]) for index in chunks]
++        (right, right_rows), (left, left_rows) = [run(index) for index in chunks]
++        assert session.submit_rows("norm.weight", slots[0], right_rows, finish) is None
++        canonical = session.submit_rows("norm.weight", slots[1], left_rows, finish)
++        session.validate_complete()
++    assert torch.count_nonzero(left + right).item() == 0
++    assert torch.count_nonzero(whole).item() == whole.numel()
++    assert canonical is not None
++    assert torch.equal(_bytes(canonical), _bytes(whole))
++    record_property("whole_dw", whole[0, 0].item())
++
++
++def test_norm_folds_affine_in_fp32():
++    residual = torch.ones(1, 4, 2048, dtype=torch.bfloat16)
++    weight = torch.full((4, 2048), 2**-8, dtype=torch.bfloat16)
++    _, normalized = hc_combine_norm(residual, None, None, weight, eps=1.0)
++    torch.testing.assert_close(normalized, torch.full_like(residual, 0.7109375), rtol=0, atol=0)
++
++    weight = torch.full((4, 2048), 0.10761654376983643, dtype=torch.float32)
++    _, normalized = hc_combine_norm(residual, None, None, weight, eps=1.0)
++    # The expanded form n + n*w hits a midpoint and rounds down to 0.78125.
++    torch.testing.assert_close(normalized, torch.full_like(residual, 0.78515625), rtol=0, atol=0)
++
++    weight = torch.full((4, 2048), 0.10761651396751404, dtype=torch.float32)
++    _, normalized = hc_combine_norm(residual, None, None, weight, eps=1.0)
++    _, golden, _ = hc_golden(residual, None, None, weight, eps=1.0)
++    torch.testing.assert_close(normalized, torch.full_like(residual, 0.78515625), rtol=0, atol=0)
++    torch.testing.assert_close(
++        golden.bfloat16(), torch.full_like(residual, 0.78125), rtol=0, atol=0
++    )
++
++
++@hc_providers
++def test_h2048_exact_folded_affine(device, provider, record_property):
++    residual = torch.full((1, 4, 2048), 0.5, dtype=torch.bfloat16, device=device)
++    pending = torch.full((1, 2048), 0.25, dtype=torch.bfloat16, device=device)
++    alpha = torch.ones((1, 4), dtype=torch.float32, device=device)
++    weight = torch.full((4, 2048), 0.1276041865348816, dtype=torch.float32, device=device)
++    residual.requires_grad_()
++    expected_next = torch.full_like(residual, 0.75)
++    expected_norm = torch.full_like(residual, 0.84765625)
++    # Exact squared mean + eps is 1. The expanded FP32 affine rounds one BF16 ULP lower.
++    x = expected_next.float().cpu()
++    expanded = (x + x * weight.cpu()).bfloat16()
++    assert torch.equal(expanded, torch.full_like(expanded, 0.84375))
++
++    for mode, args in (
++        ("inject", (residual, pending, alpha)),
++        ("norm_only", (expected_next.requires_grad_(), None, None)),
++    ):
++        updated, normalized = hc_combine_norm(*args, weight, eps=0.4375, provider=provider)
++        _, rstd, *_ = normalized.grad_fn.saved_tensors
++        assert torch.equal(_bytes(updated), _bytes(expected_next))
++        assert torch.equal(_bytes(rstd), _bytes(torch.ones_like(rstd)))
++        assert torch.equal(_bytes(normalized), _bytes(expected_norm))
++        record_property(f"{mode}_folded_bf16", normalized[0, 0, 0].item())
++    record_property("expanded_bf16", expanded[0, 0, 0].item())
++
++
++def test_local_vjp_folds_weight_grad_in_token_order():
++    residual = torch.ones(4, 4, 1, dtype=torch.bfloat16)
++    weight = torch.zeros(4, 1, dtype=torch.float32, requires_grad=True)
++    _, normalized = hc_combine_norm(residual, None, None, weight, eps=1.0)
++    cotangent = torch.tensor([1e8, 1, -1e8, 1], dtype=torch.bfloat16).view(4, 1, 1)
++    (dw,) = torch.autograd.grad(normalized, weight, cotangent.expand_as(normalized))
++    torch.testing.assert_close(dw, torch.full_like(weight, 0.7071067690849304), rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("tokens", [0, 1, 17])
++@pytest.mark.parametrize("inject", [False, True])
++def test_h2048_strided_zero_and_near_zero(tokens, inject):
++    hidden = 2048
++    gen = torch.Generator().manual_seed(12)
++    residual = torch.randn((tokens * 2, 4, hidden), generator=gen, dtype=torch.float32)
++    residual = residual.bfloat16()[::2]
++    residual[:, 0] = 0
++    residual[:, 1] *= 1e-5
++    weight = torch.randn((4, hidden), generator=gen, dtype=torch.float32).bfloat16() / 16
++    pending = alpha = None
++    if inject:
++        pending = torch.randn((tokens * 2, hidden), generator=gen, dtype=torch.float32)
++        pending = (pending * 1e-5).bfloat16()[::2]
++        alpha = torch.rand((tokens * 2, 4), generator=gen, dtype=torch.float32)[::2]
++    grad_next = torch.randn(residual.shape, generator=gen, dtype=torch.float32).bfloat16()
++    grad_norm = torch.randn(residual.shape, generator=gen, dtype=torch.float32).bfloat16()
++    expected_next, expected_norm, expected_grads = hc_golden(
++        residual, pending, alpha, weight, grad_next=grad_next, grad_norm=grad_norm
++    )
++
++    args = residual, pending, alpha, weight
++    inputs = tuple(x.requires_grad_() for x in args if x is not None)
++    actual = hc_combine_norm(*args)
++    grads = torch.autograd.grad(actual, inputs, (grad_next, grad_norm))
++    torch.testing.assert_close(actual[0], expected_next, rtol=0, atol=0)
++    torch.testing.assert_close(actual[1], expected_norm.bfloat16(), **_H2048_ROUNDED_NORM_ACCURACY)
++    for grad, expected in zip(grads, expected_grads, strict=True):
++        torch.testing.assert_close(grad, expected.to(grad.dtype), **_H2048_CAST_VJP_ACCURACY)
++    if tokens == 0:
++        assert torch.count_nonzero(grads[-1]).item() == 0
++
++
++@pytest.mark.parametrize("with_pending", [False, True])
++def test_rejects_unpaired_pending_and_alpha(with_pending):
++    residual = torch.zeros(1, 4, 2, dtype=torch.bfloat16)
++    pending = torch.zeros(1, 2, dtype=torch.bfloat16) if with_pending else None
++    alpha = None if with_pending else torch.zeros(1, 4, dtype=torch.float32)
++    weight = torch.zeros(4, 2, dtype=torch.float32)
++    with pytest.raises(ValueError, match="pending and alpha"):
++        hc_combine_norm(residual, pending, alpha, weight)
++
++
++def _bytes(tensor):
++    return tensor.contiguous().view(torch.uint8)
++
++
++@requires_hc_triton
++@pytest.mark.parametrize("output_ids", [(0,), (1,), (0, 1)], ids=["dRnext", "dN", "both"])
++@pytest.mark.parametrize(
++    ("tokens", "inject", "layout"),
++    [
++        (0, True, "dense"),
++        (0, False, "dense"),
++        (1, True, "dense"),
++        (1, False, "dense"),
++        (17, True, "dense"),
++        (33, True, "strided"),
++        (33, True, "outer"),
++        (17, True, "offset"),
++        (17, True, "neg_view"),
++    ],
++)
++def test_hc_fused_unfused_parity(tokens, inject, layout, output_ids, record_property):
++    generator = torch.Generator().manual_seed(923)
++    residual = torch.randn((tokens, 4, 2048), generator=generator)
++    residual += torch.tensor([-1.0, 0.25, 0.75, 2.0]).view(1, 4, 1)
++    pending = torch.randn((tokens, 2048), generator=generator)
++    alpha = torch.tensor([0.671875 + 2**-12, 0.25, 1.125, 1.75]).repeat(tokens, 1)
++    if inject and tokens:
++        residual[0, 0, 0] = -1.0
++        residual[0, 1, 1] = -1.5
++        residual[0, 2, 2] = -0.5625
++        pending[0, :3] = torch.tensor([1.5, 1.5, -0.5703125])
++        alpha[0, 1:3] = torch.tensor([1.0 + 2**-23, 0.6484375])
++    weight = torch.rand((4, 2048), generator=generator) / 4 - 0.125
++    if not inject or layout == "strided":
++        weight = weight.bfloat16()
++
++    def on_device(x):
++        if layout == "outer":
++            storage = torch.empty((2 * x.shape[0], *x.shape[1:]), dtype=x.dtype, device="cuda")
++            return storage[::2].copy_(x)
++        if layout == "strided":
++            storage = torch.empty((*x.shape[:-1], x.shape[-1] * 2), dtype=x.dtype, device="cuda")
++            return storage[..., ::2].copy_(x)
++        if layout == "offset":
++            storage = torch.empty((x.numel() + 1,), dtype=x.dtype, device="cuda")
++            return storage[1:].view_as(x).copy_(x)
++        if layout == "neg_view":
++            return torch._neg_view((-x).cuda())
++        return x.cuda()
++
++    args = (
++        on_device(residual.bfloat16()).requires_grad_(),
++        on_device(pending.bfloat16()).requires_grad_() if inject else None,
++        on_device(alpha).requires_grad_() if inject else None,
++        on_device(weight).requires_grad_(),
++    )
++    inputs = tuple(x for x in args if x is not None)
++    cotangents = tuple(
++        on_device(torch.randn(residual.shape, generator=generator).bfloat16()) for _ in range(2)
++    )
++
++    results = []
++    for provider in ("unfused", "fused"):
++        outputs = hc_combine_norm(*args, provider=provider)
++        grads = torch.autograd.grad(
++            tuple(outputs[i] for i in output_ids), inputs, tuple(cotangents[i] for i in output_ids)
++        )
++        results.append((*outputs, *grads))
++
++    names = ("residual_next", "normalized", "dR", "du", "dalpha", "dw")
++    if not inject:
++        names = ("residual_next", "normalized", "dR", "dw")
++    for name, unfused, fused in zip(names, *results, strict=True):
++        assert fused.dtype == unfused.dtype
++        assert fused.shape == unfused.shape
++        mismatch = _bytes(fused) != _bytes(unfused)
++        mismatch_count = torch.count_nonzero(mismatch).item()
++        record_property(f"{name}_byte_mismatches", mismatch_count)
++        assert mismatch_count == 0, f"{name}: {mismatch_count} differing bytes"
++
++    expected_next, expected_norm, expected_grads = hc_golden(
++        *args,
++        grad_next=cotangents[0] if 0 in output_ids else None,
++        grad_norm=cotangents[1] if 1 in output_ids else None,
++    )
++    actual_next, actual_norm, *actual_grads = results[1]
++    assert torch.equal(_bytes(actual_next.cpu()), _bytes(expected_next))
++    if inject and output_ids == (0, 1):
++        residual_arg, pending_arg, alpha_arg, _ = args
++        with torch.no_grad():
++            standalone = hc._residual_update(residual_arg, pending_arg, alpha_arg, use_triton=True)
++            x, u, a = residual_arg.float(), pending_arg[:, None].float(), alpha_arg[..., None]
++            old = (x + a * u).bfloat16()
++            native = torch.addcmul(x, a, u).bfloat16()
++        assert torch.equal(_bytes(standalone), _bytes(actual_next))
++        expected_gpu_bytes = _bytes(expected_next.cuda())
++        for name, result in (("old_separate", old), ("native_addcmul", native)):
++            mismatches = torch.count_nonzero(_bytes(result) != expected_gpu_bytes).item()
++            record_property(f"{name}_residual_byte_mismatches", mismatches)
++    for name, actual, expected in zip(
++        names[1:], (actual_norm, *actual_grads), (expected_norm, *expected_grads), strict=True
++    ):
++        actual = actual.cpu().double()
++        if actual.numel():
++            record_property(f"{name}_golden_max_abs", (actual - expected).abs().max().item())
++        torch.testing.assert_close(actual, expected, **_H2048_ACCURACY)
++
++
++@requires_hc_triton
++@pytest.mark.parametrize("provider", ["unfused", "fused"])
++def test_hc_h2048_packed_split_and_repeat(provider):
++    generator = torch.Generator().manual_seed(924)
++    residual = torch.randn((33, 4, 2048), generator=generator).bfloat16().cuda()
++    pending = torch.randn((33, 2048), generator=generator).bfloat16().cuda()
++    alpha = torch.rand((33, 4), generator=generator).cuda()
++    weight = (torch.randn((4, 2048), generator=generator) / 8).cuda().requires_grad_()
++    positions = [1, 16, 32]
++    cotangents = []
++    for _ in range(2):
++        dy = torch.zeros_like(residual)
++        dy[positions] = (
++            torch.randn((len(positions), 4, 2048), generator=generator).bfloat16().cuda()
++        )
++        cotangents.append(dy)
++
++    def run(index):
++        inputs = tuple(x[index].requires_grad_() for x in (residual, pending, alpha))
++        outputs = hc_combine_norm(*inputs, weight, provider=provider)
++        grads = torch.autograd.grad(
++            outputs, (*inputs, weight), tuple(dy[index] for dy in cotangents)
++        )
++        return (*outputs, *grads)
++
++    packed = run(slice(None))
++    repeated = run(slice(None))
++    split_rows = [run(slice(i, i + 1)) for i in positions]
++    # Reconstruct dW in logical token order from per-token FP32 contributions.
++    split_dw = torch.zeros_like(weight)
++    for row in split_rows:
++        split_dw = split_dw + row[-1]
++    split = [torch.cat(rows) for rows in zip(*(row[:-1] for row in split_rows), strict=True)]
++
++    for actual, expected in zip(packed, repeated, strict=True):
++        assert torch.equal(_bytes(actual), _bytes(expected))
++    for actual, expected in zip(packed[:-1], split, strict=True):
++        assert torch.equal(_bytes(actual[positions]), _bytes(expected))
++    assert torch.equal(_bytes(packed[-1]), _bytes(split_dw))

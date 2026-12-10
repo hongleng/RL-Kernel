@@ -1,0 +1,10 @@
+benchmarks/operators/norm/benchmark_qwen4_hc_combine_norm.py
+docs/.nav.yml
+docs/operators/README.md
+docs/operators/qwen4-hc-combine-norm.md
+rl_engine/backends/shared/triton/model_specific/qwen4/hc.py
+rl_engine/backends/shared/triton/norm/rmsnorm.py
+rl_engine/models/qwen4/hc.py
+tests/helpers/qwen4_hc_golden.py
+tests/models/qwen4/__init__.py
+tests/models/qwen4/test_hc_combine_norm.py

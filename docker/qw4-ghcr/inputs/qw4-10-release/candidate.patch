@@ -1,0 +1,1046 @@
+diff --git a/benchmarks/operators/embedding/benchmark_qwen4_ple_hash.py b/benchmarks/operators/embedding/benchmark_qwen4_ple_hash.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0eabd835f2e327c06ba9a630bf0241abc0ac51d7
+--- /dev/null
++++ b/benchmarks/operators/embedding/benchmark_qwen4_ple_hash.py
+@@ -0,0 +1,169 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 RL-Kernel Contributors
++
++"""Measure the Qwen4 PLE hash in isolation with identical inputs across devices."""
++
++import argparse
++import json
++import tempfile
++import time
++from functools import partial
++from itertools import accumulate
++from pathlib import Path
++from statistics import median
++
++import torch
++
++from rl_engine.models.qwen4.ple import PleHashLayout, ple_ngram_hash
++
++_VOCAB_SIZE = 248320
++_EOS = 248044
++_SEED = 92310
++_CASES = (
++    ("decode-1", (1,)),
++    ("decode-16", (1,) * 16),
++    ("decode-128", (1,) * 128),
++    ("prefill-2048", (2048,)),
++    ("prefill-ragged-8192", (0, 17, 509, 1024, 13, 1517, 2048, 3064)),
++)
++
++
++def _inputs(name, lengths):
++    generator = torch.Generator().manual_seed(_SEED)
++    prefix = 2 if name.startswith("decode") else 0
++    requests = [
++        torch.randint(_VOCAB_SIZE, (prefix + length,), generator=generator) for length in lengths
++    ]
++    ids = torch.cat([request[prefix:] for request in requests])
++    offsets = torch.tensor(list(accumulate(lengths, initial=0)))
++    history = (
++        torch.stack([request[:prefix] for request in requests])
++        if prefix
++        else torch.full((len(lengths), 2), _EOS)
++    )
++    return ids, offsets, history
++
++
++def _launches(run, device):
++    activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
++    with torch.profiler.profile(activities=activities) as profile:
++        run()
++        torch.cuda.synchronize(device)
++    with tempfile.TemporaryDirectory() as tmp:
++        trace = Path(tmp) / "trace.json"
++        profile.export_chrome_trace(str(trace))
++        events = json.loads(trace.read_text())["traceEvents"]
++    launches = sum(event.get("cat") == "kernel" for event in events)
++    if launches == 0:
++        raise RuntimeError("Profiler recorded no device kernels for ple_ngram_hash")
++    return launches
++
++
++def _measure(run, device, warmup, groups, iterations):
++    for _ in range(warmup):
++        run()
++    gpu = device.type == "cuda"
++    gpu_ms, wall_ms = [], []
++    peak = launches = None
++    if gpu:
++        torch.cuda.synchronize(device)
++        start = torch.cuda.Event(enable_timing=True)
++        end = torch.cuda.Event(enable_timing=True)
++    for _ in range(groups):
++        if gpu:
++            start.record()
++        start_wall = time.perf_counter()
++        for _ in range(iterations):
++            run()
++        if gpu:
++            end.record()
++            end.synchronize()
++            gpu_ms.append(start.elapsed_time(end) / iterations)
++        wall_ms.append((time.perf_counter() - start_wall) * 1000 / iterations)
++    if gpu:
++        baseline = torch.cuda.memory_allocated(device)
++        torch.cuda.reset_peak_memory_stats(device)
++        run()
++        torch.cuda.synchronize(device)
++        peak = torch.cuda.max_memory_allocated(device) - baseline
++        launches = _launches(run, device)
++    return {
++        "latency_ms": median(gpu_ms or wall_ms),
++        "event_group_ms_per_call": gpu_ms,
++        "wall_group_ms_per_call": wall_ms,
++        "peak_incremental_gpu_bytes": peak,
++        "device_kernel_launches": launches,
++    }
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
++    parser.add_argument("--warmup", type=int, default=20)
++    parser.add_argument("--groups", type=int, default=5)
++    parser.add_argument("--iterations", type=int, default=100, help="calls per timing group")
++    args = parser.parse_args()
++    if min(args.warmup, args.groups, args.iterations) < 1:
++        parser.error("warmup, groups and iterations must be positive")
++    if args.device == "cuda" and not torch.cuda.is_available():
++        parser.error("a CUDA or ROCm PyTorch device is required for --device cuda")
++    device = torch.device("cpu" if args.device == "cpu" else "cuda:0")
++    if device.type == "cuda":
++        torch.cuda.set_device(device)
++        properties = torch.cuda.get_device_properties(device)
++        device_name = properties.name
++        architecture = (
++            properties.gcnArchName
++            if torch.version.hip
++            else f"sm{properties.major}{properties.minor}"
++        )
++    else:
++        device_name, architecture = "CPU", None
++    config = {
++        "vocab_size": _VOCAB_SIZE,
++        "eos_token_id": _EOS,
++        "ngram_vocab_size_base": 10_000_000,
++        "ple_layer_index": 0,
++    }
++    cpu_layout = PleHashLayout.from_config(**config)
++    layout = (
++        cpu_layout if device.type == "cpu" else PleHashLayout.from_config(**config, device=device)
++    )
++    results = []
++    for name, lengths in _CASES:
++        inputs = _inputs(name, lengths)
++        expected = ple_ngram_hash(*inputs, cpu_layout)
++        assert expected.shape == (sum(lengths), 16) and expected.is_contiguous()
++        assert ((0 <= expected) & (expected < 160_003_086)).all()
++        run = partial(ple_ngram_hash, *(tensor.to(device) for tensor in inputs), layout)
++        torch.testing.assert_close(run().cpu(), expected, rtol=0, atol=0)
++        metrics = _measure(run, device, args.warmup, args.groups, args.iterations)
++        results.append(
++            {
++                "case": name,
++                "batch_size": len(lengths),
++                "tokens": sum(lengths),
++                "request_lengths": lengths,
++                "tokens_per_second": sum(lengths) * 1000 / metrics["latency_ms"],
++                **metrics,
++            }
++        )
++    print(
++        json.dumps(
++            {
++                **vars(args),
++                "seed": _SEED,
++                "device_name": device_name,
++                "architecture": architecture,
++                "torch": torch.__version__,
++                "cuda": torch.version.cuda,
++                "hip": torch.version.hip,
++                "results": results,
++            },
++            indent=2,
++        )
++    )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/docs/.nav.yml b/docs/.nav.yml
+index 4b62cddc0c7f37ecfaf37b683133da8c3de34eca..7a60f5fd70f74091d0e615e12d94ea298deba556 100644
+--- a/docs/.nav.yml
++++ b/docs/.nav.yml
+@@ -34,6 +34,7 @@ nav:
+       - operators/sampling.md
+       - operators/det-gemm.md
+       - operators/embedding.md
++      - operators/qwen4-ple-hash.md
+       - operators/dsv4-moe.md
+       - operators/fp8-group-quant.md
+       - operators/stable-topk.md
+diff --git a/docs/operators/README.md b/docs/operators/README.md
+index 956f05f0c490330c8569d862ee00ac4e2319962c..9270416c88ffd4fe0eb28a3f002b2c80043aad1f 100644
+--- a/docs/operators/README.md
++++ b/docs/operators/README.md
+@@ -32,6 +32,7 @@ Every operator page should include:
+ - [Matmul](matmul.md)
+ - [Sampling](sampling.md)
+ - [Token Embedding](embedding.md)
++- [Qwen4 PLE N-gram Hash](qwen4-ple-hash.md)
+ - DSv4 (SM90 batch-invariant kernel set; start at the [DSv4 design](../architecture/dsv4-design.md)):
+   - [DSv4 MoE](dsv4-moe.md)
+   - [DSv4 FP8 Group Quant](fp8-group-quant.md)
+diff --git a/docs/operators/qwen4-ple-hash.md b/docs/operators/qwen4-ple-hash.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..43aba6434b0955ba6920f5885c9a5d6b71bd00fe
+--- /dev/null
++++ b/docs/operators/qwen4-ple-hash.md
+@@ -0,0 +1,72 @@
++# Qwen4 PLE N-gram Hash
++
++QW4-10 maps packed raw Qwen4-35B-A3B token IDs to logical row IDs for one PLE layer.
++QW4-11 consumes the rows in column order for table lookup. [RFC #923](https://github.com/RL-Align/RL-Kernel/issues/923) · [QW4-11 interface](https://github.com/RL-Align/RL-Kernel/issues/923#issuecomment-7516528513)
++
++## Public entry point
++
++```python
++import torch
++from rl_engine.models.qwen4.ple import PleHashLayout, ple_ngram_hash
++
++device = torch.device("cpu")  # Use "cuda:0" on CUDA or ROCm.
++layout = PleHashLayout.from_config(
++    vocab_size=248320,
++    eos_token_id=248044,
++    ngram_vocab_size_base=10_000_000,
++    ple_layer_index=0,
++    device=device,
++)
++rows = ple_ngram_hash(
++    torch.tensor([13], device=device),
++    torch.tensor([0, 1], device=device),
++    torch.tensor([[248044, 248044]], device=device),
++    layout,
++)
++```
++
++| Value | Shape and requirements |
++| --- | --- |
++| `input_ids` | int64 `[T]` in request order, using raw vocabulary IDs in `[0, 248320)` |
++| `query_offsets` | int64 `[B+1]`, nondecreasing from 0 to T. Repeated offsets denote empty requests. |
++| `previous2` | int64 `[B,2]`, the last two raw IDs before each chunk, oldest first. Left-pad missing history with EOS 248044. |
++| `layout` | Construct once per PLE layer using its zero-based index among PLE layers. Constant tensors and all inputs share one device. |
++| `rows` | Same-device contiguous int64 `[T,16]`, with bigram heads 0–7 then trigram heads 0–7. T=0 yields `[0,16]`. |
++
++The caller validates ID ranges and offset values while preparing metadata. The hash checks shape, dtype and device. Each request has independent history. A historical EOS replaces older positions with EOS, and the current EOS can still read its prior context. Raw image and video placeholders participate in both the current and subsequent hashes. Retained padding positions receive valid IDs so QW4-11 can use its activation mask after lookup.
++
++Products wrap to signed int64. The hash XORs the first two or three products, takes the nonnegative remainder for each positive head prime, then adds that head's logical offset. Output IDs for the released layer are in `[0,160003086)`. The table rounds up to 160003584 rows and splits into 128 consecutive logical shards. Use `divmod(row, 1250028)` with the QW4-11 checkpoint adapter. Apply a physical stride of 1250304 only when addressing storage padded to that stride.
++
++## Capability and device execution
++
++| Device | Provider | Evidence |
++| --- | --- | --- |
++| CPU | PyTorch ATen CPU | Independent scalar integer oracle and CPU handoff |
++| CUDA | PyTorch ATen CUDA | SM86 exact tests and device kernels for indexing, multiplication, XOR and remainder. H100 SM90 qualification pending. |
++| ROCm | PyTorch ATen HIP via the PyTorch `cuda` device API | MI350X or MI355X gfx950 qualification pending. |
++
++The model entry point invokes ATen on the input device. It uses the same direct-call pattern as DSv4.1's model-local `NgramHasher`. Placement is explicit and there is no CPU fallback or RL-Kernel registry selection. This forward-only entry point processes a local packed step. The caller owns prefix state, checkpoint placement and the activation mask.
++
++DSv4.1 provides the history, multiply–XOR, prime remainder and head-offset pattern. Qwen4 uses a different seed, raw IDs, EOS history, packed metadata and table geometry. Those differences prevent direct use of DSv4.1's hasher. Its CUDA Engram kernel is a post-lookup gate. Both paths already use ATen for the same integer primitives. [Maintainer scope](https://github.com/RL-Align/RL-Kernel/issues/923#issuecomment-7402886140)
++
++## Exact validation
++
++Run from the checkout root with PyTorch and pytest installed. Use one visible target GPU per run. The target checks assert the model, architecture and runtime. NVIDIA needs `nvidia-smi` for its device inventory. AMD needs `amd-smi` and `rocminfo`.
++
++```bash
++bash scripts/validate_qwen4_ple_hash.sh cpu /tmp/qw4-10-cpu
++bash scripts/validate_qwen4_ple_hash.sh H100 /tmp/qw4-10-h100
++bash scripts/validate_qwen4_ple_hash.sh MI350X /tmp/qw4-10-mi350x  # Use MI355X for that SKU.
++```
++
++The GPU runner executes the ten fixed `[cuda]` nodes on either runtime and saves collection, JUnit, inventory, environment, logs, raw oracle and device rows, the row hash and the provider trace. Match all 176 int64 values exactly and inspect the trace for the recorded hash range and its device kernels. Record the candidate source manifest and target image digest alongside each run.
++
++## Benchmark
++
++```bash
++python -m benchmarks.operators.embedding.benchmark_qwen4_ple_hash --device cuda > benchmark.json
++python -m benchmarks.operators.embedding.benchmark_qwen4_ple_hash \
++  --device cpu --warmup 1 --groups 1 --iterations 1
++```
++
++The fixed inputs cover one-token decode with two real prefix IDs at B=T=1/16/128 and prefill at (B,T)=(1,2048) and (8,8192), including a ragged batch with an empty segment. It verifies the device rows against the same CPU input rows before timing. Five groups report warm GPU event and wall-clock timing, throughput, incremental peak CUDA/HIP allocator bytes and kernel launches from a separate profiled call. CPU reports wall-clock timing and throughput. Allocator bytes and kernel launches are GPU-only metrics. Input and layout construction, host metadata preparation, transfers, profiling and table lookup stay outside the timed loop.
+diff --git a/rl_engine/models/qwen4/ple.py b/rl_engine/models/qwen4/ple.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..95079a4ef050a9bbdcac74e7a7fd1957fd9d1eed
+--- /dev/null
++++ b/rl_engine/models/qwen4/ple.py
+@@ -0,0 +1,150 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 RL-Kernel Contributors
++"""Qwen4 PLE n-gram row indices."""
++
++from dataclasses import dataclass
++from itertools import accumulate
++from math import isqrt
++
++import torch
++from torch import Tensor
++
++_MASK64 = (1 << 64) - 1
++_SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
++_HEADS_PER_ORDER = 8
++_HEAD_COUNT = 2 * _HEADS_PER_ORDER
++
++
++def _splitmix64(value: int) -> int:
++    value = (value + _SPLITMIX_GAMMA) & _MASK64
++    value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
++    value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & _MASK64
++    return value ^ (value >> 31)
++
++
++def _is_prime(value: int) -> bool:
++    return value == 2 or (
++        value > 2
++        and value % 2 != 0
++        and all(value % divisor for divisor in range(3, isqrt(value) + 1, 2))
++    )
++
++
++@dataclass(frozen=True)
++class PleHashLayout:
++    """Per-layer integer tensors for 8 bigram heads followed by 8 trigram heads."""
++
++    multipliers: Tensor
++    primes: Tensor
++    offsets: Tensor
++    eos_token_id: int
++
++    @classmethod
++    def from_config(
++        cls,
++        *,
++        vocab_size: int,
++        eos_token_id: int,
++        ngram_vocab_size_base: int,
++        ple_layer_index: int,
++        seed: int = 1234,
++        device: torch.device | str = "cpu",
++    ) -> "PleHashLayout":
++        """Build once per layer using its zero-based index among PLE layers."""
++        half_bound = max(1, ((1 << 63) - 1) // vocab_size // 2)
++        layer_seed = seed + 10007 * ple_layer_index
++        multipliers = [
++            2 * (_splitmix64(layer_seed + _SPLITMIX_GAMMA * position) % half_bound) + 1
++            for position in range(1, 4)
++        ]
++
++        first_head = ple_layer_index * _HEAD_COUNT
++        primes = []
++        candidate = ngram_vocab_size_base
++        while len(primes) < first_head + _HEAD_COUNT:
++            if _is_prime(candidate):
++                primes.append(candidate)
++            candidate += 1
++        primes = primes[first_head:]
++        offsets = list(accumulate(primes[:-1], initial=0))
++        return cls(
++            torch.tensor(multipliers, dtype=torch.int64, device=device),
++            torch.tensor(primes, dtype=torch.int64, device=device),
++            torch.tensor(offsets, dtype=torch.int64, device=device),
++            eos_token_id,
++        )
++
++
++def ple_ngram_hash(
++    input_ids: Tensor, query_offsets: Tensor, previous2: Tensor, layout: PleHashLayout
++) -> Tensor:
++    """Map packed raw token IDs to contiguous int64 ``[T, 16]`` logical table rows.
++
++    The caller validates that ``query_offsets[B+1]`` is nondecreasing, starts
++    at 0, and ends at T. Repeated offsets represent empty requests. The caller
++    restores raw image and video token IDs and validates that ``input_ids[T]``
++    and ``previous2[B, 2]`` contain IDs in the model vocabulary.
++
++    ``previous2`` supplies each request's last two raw IDs before its chunk,
++    including any cached prefix, oldest first and left-padded with EOS. Looking
++    back from the current token, slots older than the first historical EOS are
++    filled with EOS. A current EOS can still use its history.
++
++    This function checks tensor shapes, dtype, and device. All input and layout
++    tensors must be int64 on the same device.
++
++    Columns 0–7 are bigram heads and 8–15 are trigram heads. The row IDs apply
++    to the unsharded layer table, before any shard padding. For the published
++    128-shard layout, round this layer's total head rows up to a multiple of
++    512 and divide by 128 to get the logical rows per shard. Use that value
++    for the shard quotient and remainder (1,250,028 at PLE layer index 0).
++    The physical shard stride (1,250,304 for that layer) is used only to
++    address the padded storage after finding the shard and local row.
++    """
++    if input_ids.ndim != 1:
++        raise ValueError("input_ids must have shape [T]")
++    if query_offsets.ndim != 1 or query_offsets.numel() == 0:
++        raise ValueError("query_offsets must have shape [B+1]")
++    if previous2.shape != (query_offsets.numel() - 1, 2):
++        raise ValueError("previous2 must have shape [B, 2]")
++
++    layout_tensors = (
++        ("layout.multipliers", layout.multipliers, (3,)),
++        ("layout.primes", layout.primes, (_HEAD_COUNT,)),
++        ("layout.offsets", layout.offsets, (_HEAD_COUNT,)),
++    )
++    for name, tensor, shape in layout_tensors:
++        if tensor.shape != shape:
++            raise ValueError(f"{name} must have shape {shape}")
++    for name, tensor, _ in (
++        ("input_ids", input_ids, None),
++        ("query_offsets", query_offsets, None),
++        ("previous2", previous2, None),
++        *layout_tensors,
++    ):
++        if tensor.dtype != torch.int64 or tensor.device != input_ids.device:
++            raise ValueError(f"{name} must be int64 on {input_ids.device}")
++
++    positions = torch.arange(input_ids.numel(), device=input_ids.device)
++    # The upper bound assigns tokens after repeated offsets to the next nonempty request.
++    requests = torch.searchsorted(query_offsets[1:].contiguous(), positions, right=True)
++    starts = query_offsets[requests, None]
++    lookback_positions = positions[:, None] - torch.arange(1, 3, device=input_ids.device)
++    # The two prefix slots immediately precede each request's chunk in logical position.
++    history_indices = 2 * requests[:, None] + (lookback_positions - starts) + 2
++    token_indices = torch.where(
++        lookback_positions >= starts, previous2.numel() + lookback_positions, history_indices
++    )
++    tokens = torch.cat((previous2.reshape(-1), input_ids))
++    previous_id, older_id = tokens[token_indices].unbind(dim=1)
++    older_id = torch.where(previous_id == layout.eos_token_id, layout.eos_token_id, older_id)
++
++    # int64 products keep the low 64 bits, interpreted as signed for remainder.
++    current = input_ids * layout.multipliers[0]
++    previous = previous_id * layout.multipliers[1]
++    older = older_id * layout.multipliers[2]
++    bigram = current ^ previous
++    trigram = bigram ^ older
++    hashes = torch.stack((bigram, trigram), dim=1).unsqueeze(-1)
++    primes = layout.primes.reshape(2, _HEADS_PER_ORDER)
++    return hashes.remainder(primes).flatten(1) + layout.offsets
+diff --git a/scripts/validate_qwen4_ple_hash.sh b/scripts/validate_qwen4_ple_hash.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a68c94bf52067fb8de56364cc5647e73cab337f
+--- /dev/null
++++ b/scripts/validate_qwen4_ple_hash.sh
+@@ -0,0 +1,53 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 RL-Kernel Contributors
++
++set -euo pipefail
++if [[ $# != 2 ]]; then
++    echo 'Usage: bash scripts/validate_qwen4_ple_hash.sh {cpu|RTX 3050 Ti|H100|MI350X|MI355X} ABS_OUT' >&2
++    exit 2
++fi
++sku=$1
++out=$2
++case "$sku" in
++    cpu|'RTX 3050 Ti'|H100|MI350X|MI355X) ;;
++    *) echo "Unsupported qualification target: $sku" >&2; exit 2 ;;
++esac
++mkdir -p "$out"
++out=$(cd "$out" && pwd)
++cd "$(dirname "${BASH_SOURCE[0]}")/.."
++export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
++export PYTHONDONTWRITEBYTECODE=1
++tests=tests/models/qwen4/test_ple_ngram_hash.py
++git rev-parse HEAD > "$out/head.txt"
++
++if [[ "$sku" == cpu ]]; then
++    python -m pytest -p no:cacheprovider -q -ra "$tests" -k 'not cuda' \
++        --junitxml="$out/pytest.xml" 2>&1 | tee "$out/pytest.log"
++    exit
++fi
++
++tools_dir=tools/validation/models
++cp "$tools_dir/qwen4_ple_hash_device_nodes.txt" "$out/device-nodes.txt"
++mapfile -t nodes < "$out/device-nodes.txt"
++test "${#nodes[@]}" -eq 10
++python -m pytest -p no:cacheprovider -q --collect-only "${nodes[@]}" | tee "$out/collection.log"
++diff -u "$out/device-nodes.txt" <(sed -n '/^tests\/.*\[cuda\]$/p' "$out/collection.log")
++case "$sku" in
++    MI350X|MI355X) { amd-smi version && amd-smi list && rocminfo; } > "$out/hardware.txt" 2>&1 ;;
++    *) nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader > "$out/hardware.txt" ;;
++esac
++python "$tools_dir/qwen4_ple_hash_witness.py" "$sku" "$out" 2>&1 | tee "$out/witness.log"
++python -m pytest -p no:cacheprovider -q -ra "${nodes[@]}" \
++    --junitxml="$out/pytest.xml" 2>&1 | tee "$out/pytest.log"
++python - "$out" <<'PY'
++import sys
++import xml.etree.ElementTree as ET
++from pathlib import Path
++
++out = Path(sys.argv[1])
++expected = [node.split("::", 1)[1] for node in (out / "device-nodes.txt").read_text().splitlines()]
++cases = list(ET.parse(out / "pytest.xml").iter("testcase"))
++assert [case.get("name") for case in cases] == expected
++assert not any(child.tag in {"skipped", "failure", "error"} for case in cases for child in case)
++PY
+diff --git a/tests/models/qwen4/test_ple_ngram_hash.py b/tests/models/qwen4/test_ple_ngram_hash.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2b531cad586cc651cb0410ba8c0542620ab5405
+--- /dev/null
++++ b/tests/models/qwen4/test_ple_ngram_hash.py
+@@ -0,0 +1,392 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 RL-Kernel Contributors
++
++from dataclasses import replace
++from itertools import accumulate, chain
++
++import pytest
++import torch
++
++from rl_engine.models.qwen4.ple import PleHashLayout, ple_ngram_hash
++
++_SMALL_PRIMES = (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59)
++_PUBLISHED_MULTIPLIERS = (23703573157769, 20109073645365, 8052911324071)
++_PUBLISHED_PRIMES = (
++    10000019,
++    10000079,
++    10000103,
++    10000121,
++    10000139,
++    10000141,
++    10000169,
++    10000189,
++    10000223,
++    10000229,
++    10000247,
++    10000253,
++    10000261,
++    10000271,
++    10000303,
++    10000339,
++)
++_EOS = 248044
++_IMAGE = 248056
++_VIDEO = 248057
++
++
++@pytest.fixture(
++    scope="module",
++    params=[
++        "cpu",
++        pytest.param(
++            "cuda",
++            marks=pytest.mark.skipif(
++                not torch.cuda.is_available(), reason="CUDA/HIP device unavailable"
++            ),
++        ),
++    ],
++)
++def device(request):
++    return torch.device(request.param)
++
++
++@pytest.fixture(scope="module")
++def layout(device):
++    return PleHashLayout.from_config(
++        vocab_size=248320,
++        eos_token_id=_EOS,
++        ngram_vocab_size_base=10_000_000,
++        ple_layer_index=0,
++        device=device,
++    )
++
++
++def test_nonzero_dense_layer_layout(device):
++    layout = PleHashLayout.from_config(
++        vocab_size=248320,
++        eos_token_id=_EOS,
++        ngram_vocab_size_base=10_000_000,
++        ple_layer_index=1,
++        device=device,
++    )
++    # Golden from Transformers 8b604ad7f5d4 using the release config at dense layer 1.
++    primes = [
++        10000349,
++        10000357,
++        10000363,
++        10000379,
++        10000439,
++        10000451,
++        10000453,
++        10000457,
++        10000481,
++        10000511,
++        10000537,
++        10000583,
++        10000591,
++        10000609,
++        10000643,
++        10000651,
++    ]
++    assert layout.multipliers.tolist() == [3352040966061, 19752442147475, 10742103100073]
++    assert layout.primes.tolist() == primes
++    assert layout.offsets.tolist() == list(accumulate(primes[:-1], initial=0))
++    # Logical shard sizes depend on the layer's table, even with the same physical stride.
++    logical_rows = (layout.offsets[-1] + layout.primes[-1]).item()
++    assert ((logical_rows + 511) // 512) * 512 // 128 == 1_250_064
++
++
++def test_published_layout_and_rows(device, layout):
++    assert tuple(layout.multipliers.tolist()) == _PUBLISHED_MULTIPLIERS
++    assert tuple(layout.primes.tolist()) == _PUBLISHED_PRIMES
++    assert layout.offsets.tolist() == list(accumulate(_PUBLISHED_PRIMES[:-1], initial=0))
++    assert (layout.offsets[-1] + layout.primes[-1]).item() == 160_003_086
++
++    rows = ple_ngram_hash(
++        torch.tensor([13], device=device),
++        torch.tensor([0, 1], device=device),
++        torch.tensor([[_EOS, _EOS]], device=device),
++        layout,
++    )
++    expected = torch.tensor(
++        [
++            [
++                9613572,
++                14832036,
++                23479735,
++                30175231,
++                49193319,
++                55523927,
++                66050423,
++                77168126,
++                87517070,
++                93316918,
++                100133216,
++                115544615,
++                123719425,
++                131194846,
++                144634229,
++                155196166,
++            ]
++        ],
++        device=device,
++    )
++    torch.testing.assert_close(rows, expected, rtol=0, atol=0)
++
++
++def _oracle_rows(windows, multipliers, primes):
++    """Scalar Python oracle over explicit (current, previous, older) windows."""
++    rows = []
++    for window in windows:
++        current, previous, older = [
++            (token * multiplier) & ((1 << 64) - 1)
++            for token, multiplier in zip(window, multipliers, strict=True)
++        ]
++        bigram = current ^ previous
++        trigram = bigram ^ older
++        offset = 0
++        row = []
++        for head, prime in enumerate(primes):
++            mixed = bigram if head < 8 else trigram
++            signed = mixed - (1 << 64) if mixed >= 1 << 63 else mixed
++            row.append(offset + signed % prime)
++            offset += prime
++        rows.append(row)
++    return rows
++
++
++def _small_layout(device, multipliers, eos_token_id):
++    return PleHashLayout(
++        torch.tensor(multipliers, device=device),
++        torch.tensor(_SMALL_PRIMES, device=device),
++        torch.tensor(list(accumulate(_SMALL_PRIMES[:-1], initial=0)), device=device),
++        eos_token_id,
++    )
++
++
++def test_signed_wrap_and_nonnegative_remainder(device):
++    multipliers = ((1 << 62) + 1, 3, (1 << 62) + 3)
++    layout = _small_layout(device, multipliers, _EOS)
++    ids = torch.tensor([7, 1, 1], device=device)
++    result = ple_ngram_hash(
++        ids, torch.tensor([0, 3], device=device), torch.tensor([[0, 0]], device=device), layout
++    )
++    # The first bigram and the last trigram have their sign bit set after wrapping.
++    expected = torch.tensor(
++        _oracle_rows([(7, 0, 0), (1, 7, 0), (1, 1, 7)], multipliers, _SMALL_PRIMES), device=device
++    )
++    torch.testing.assert_close(result, expected, rtol=0, atol=0)
++
++
++def test_eos_caps_history_and_current_eos_can_see_previous_tokens(device, layout):
++    ids = torch.tensor([13, _EOS, 17, _EOS, _EOS, 19], device=device)
++    result = ple_ngram_hash(
++        ids, torch.tensor([0, 6], device=device), torch.tensor([[7, 11]], device=device), layout
++    )
++    windows = [
++        (13, 11, 7),
++        (_EOS, 13, 11),
++        (17, _EOS, _EOS),
++        (_EOS, 17, _EOS),
++        (_EOS, _EOS, _EOS),
++        (19, _EOS, _EOS),
++    ]
++    expected = torch.tensor(
++        _oracle_rows(windows, _PUBLISHED_MULTIPLIERS, _PUBLISHED_PRIMES), device=device
++    )
++    torch.testing.assert_close(result, expected, rtol=0, atol=0)
++
++
++def test_empty_packed_segments_own_no_rows(device, layout):
++    result = ple_ngram_hash(
++        torch.tensor([13, 17, 19], device=device),
++        torch.tensor([0, 0, 1, 1, 3, 3], device=device),
++        torch.tensor([[1, 2], [3, 5], [101, 102], [7, 11], [103, 104]], device=device),
++        layout,
++    )
++    windows = [(13, 5, 3), (17, 11, 7), (19, 17, 11)]
++    expected = torch.tensor(
++        _oracle_rows(windows, _PUBLISHED_MULTIPLIERS, _PUBLISHED_PRIMES), device=device
++    )
++    torch.testing.assert_close(result, expected, rtol=0, atol=0)
++
++    empty_ids = torch.empty(0, dtype=torch.int64, device=device)
++    for request_count in (0, 2):
++        rows = ple_ngram_hash(
++            empty_ids,
++            torch.zeros(request_count + 1, dtype=torch.int64, device=device),
++            torch.full((request_count, 2), _EOS, device=device),
++            layout,
++        )
++        assert rows.shape == (0, 16)
++        assert rows.dtype == torch.int64
++        assert rows.is_contiguous()
++
++
++def test_raw_image_and_video_ids_cross_chunk_boundaries(device, layout):
++    result = ple_ngram_hash(
++        torch.tensor([_IMAGE, _VIDEO, 29], device=device),
++        torch.tensor([0, 3], device=device),
++        torch.tensor([[248319, _IMAGE]], device=device),
++        layout,
++    )
++    windows = [(_IMAGE, _IMAGE, 248319), (_VIDEO, _IMAGE, _IMAGE), (29, _VIDEO, _IMAGE)]
++    expected = torch.tensor(
++        _oracle_rows(windows, _PUBLISHED_MULTIPLIERS, _PUBLISHED_PRIMES), device=device
++    )
++    torch.testing.assert_close(result, expected, rtol=0, atol=0)
++
++
++def test_prefix_history_keeps_the_last_two_raw_ids(device, layout):
++    result = ple_ngram_hash(
++        torch.tensor([31, 37, 41, 43], device=device),
++        torch.tensor([0, 1, 2, 3, 4], device=device),
++        torch.tensor([[_EOS, _EOS], [_EOS, 11], [7, 11], [7, _EOS]], device=device),
++        layout,
++    )
++    windows = [(31, _EOS, _EOS), (37, 11, _EOS), (41, 11, 7), (43, _EOS, _EOS)]
++    expected = torch.tensor(
++        _oracle_rows(windows, _PUBLISHED_MULTIPLIERS, _PUBLISHED_PRIMES), device=device
++    )
++    torch.testing.assert_close(result, expected, rtol=0, atol=0)
++
++
++def test_packed_history_matches_decode(device, layout):
++    requests = [(13, _IMAGE, _IMAGE, 17, _EOS, 19, 23), (), (248319, _VIDEO, 29), (37,)]
++    windows = [
++        (13, _EOS, _EOS),
++        (_IMAGE, 13, _EOS),
++        (_IMAGE, _IMAGE, 13),
++        (17, _IMAGE, _IMAGE),
++        (_EOS, 17, _IMAGE),
++        (19, _EOS, _EOS),
++        (23, 19, _EOS),
++        (248319, _EOS, _EOS),
++        (_VIDEO, 248319, _EOS),
++        (29, _VIDEO, 248319),
++        (37, _EOS, _EOS),
++    ]
++    expected = torch.tensor(
++        _oracle_rows(windows, _PUBLISHED_MULTIPLIERS, _PUBLISHED_PRIMES), device=device
++    )
++
++    def hash_chunks(chunks, histories):
++        ids = torch.tensor(list(chain.from_iterable(chunks)), dtype=torch.int64, device=device)
++        offsets = torch.tensor(list(accumulate(map(len, chunks), initial=0)), device=device)
++        return ple_ngram_hash(ids, offsets, torch.tensor(histories, device=device), layout)
++
++    lengths = list(map(len, requests))
++    initial = [(_EOS, _EOS)] * len(requests)
++    prefill = hash_chunks(requests, initial)
++    torch.testing.assert_close(prefill, expected, rtol=0, atol=0)
++    expected_requests = expected.split(lengths)
++    for step in (1, 2, 3):
++        parts = [[] for _ in requests]
++        for start in range(0, max(lengths), step):
++            chunks = [request[start : start + step] for request in requests]
++            histories = [((_EOS, _EOS) + request[:start])[-2:] for request in requests]
++            rows = hash_chunks(chunks, histories)
++            for collected, chunk_rows in zip(
++                parts, rows.split(list(map(len, chunks))), strict=True
++            ):
++                collected.append(chunk_rows)
++        torch.testing.assert_close(
++            torch.cat([torch.cat(chunks) for chunks in parts]), prefill, rtol=0, atol=0
++        )
++
++    # One packed call can finish chunks of different lengths at different prefix depths.
++    spans = (slice(4, 7), slice(0, 0), slice(1, 3), slice(0, 1))
++    chunks = [request[span] for request, span in zip(requests, spans, strict=True)]
++    histories = [
++        ((_EOS, _EOS) + request[: span.start])[-2:]
++        for request, span in zip(requests, spans, strict=True)
++    ]
++    torch.testing.assert_close(
++        hash_chunks(chunks, histories),
++        torch.cat([rows[span] for rows, span in zip(expected_requests, spans, strict=True)]),
++        rtol=0,
++        atol=0,
++    )
++
++    order = (3, 1, 0, 2)
++    reordered = hash_chunks([requests[index] for index in order], initial)
++    torch.testing.assert_close(
++        reordered, torch.cat([expected_requests[index] for index in order]), rtol=0, atol=0
++    )
++
++
++def test_rejects_invalid_tensor_metadata(device, layout):
++    ids = torch.tensor([13], device=device)
++    offsets = torch.tensor([0, 1], device=device)
++    history = torch.tensor([[_EOS, _EOS]], device=device)
++    invalid = [
++        ("input_ids", ids.view(1, 1), offsets, history, layout),
++        ("input_ids", ids.int(), offsets, history, layout),
++        ("query_offsets", ids[:0], offsets[:0], history[:0], layout),
++        ("query_offsets", ids, offsets.view(1, 2), history, layout),
++        ("query_offsets", ids, offsets.int(), history, layout),
++        ("query_offsets", ids, offsets.to("meta"), history, layout),
++        ("previous2", ids, offsets, history[:, :1], layout),
++        ("previous2", ids, offsets, history[:0], layout),
++        ("previous2", ids, offsets, history.float(), layout),
++        ("multipliers", ids, offsets, history, replace(layout, multipliers=layout.multipliers[:2])),
++        ("primes", ids, offsets, history, replace(layout, primes=layout.primes.int())),
++        ("offsets", ids, offsets, history, replace(layout, offsets=layout.offsets.to("meta"))),
++    ]
++    for name, tokens, boundaries, previous2, config in invalid:
++        with pytest.raises(ValueError, match=name):
++            ple_ngram_hash(tokens, boundaries, previous2, config)
++
++
++def test_shard_rows_match_unsharded_head_columns(device, layout):
++    multipliers = (1, 1, 1)
++    small_layout = _small_layout(device, multipliers, 0)
++    result = ple_ngram_hash(
++        torch.tensor([3, 4, 7], device=device),
++        torch.tensor([0, 1, 2, 3], device=device),
++        torch.tensor([[0, 0], [0, 0], [2, 5]], device=device),
++        small_layout,
++    )
++    expected = torch.tensor(
++        _oracle_rows([(3, 0, 0), (4, 0, 0), (7, 5, 2)], multipliers, _SMALL_PRIMES), device=device
++    )
++    assert result.shape == (3, 16)
++    assert result.dtype == torch.int64
++    assert result.is_contiguous()
++    torch.testing.assert_close(result, expected, rtol=0, atol=0)
++
++    # Each populated physical row stores the corresponding global logical row ID.
++    shard_rows, physical_stride = 7, 11
++    logical_rows = sum(_SMALL_PRIMES)
++    shards = (logical_rows + shard_rows - 1) // shard_rows
++    logical = torch.arange(shards * shard_rows, device=device).reshape(shards, shard_rows)
++    table = torch.full((shards, physical_stride), -1, dtype=torch.int64, device=device)
++    table[:, :shard_rows] = logical.masked_fill(logical >= logical_rows, -1)
++    shard = result // shard_rows
++    local = result % shard_rows
++    torch.testing.assert_close(result[:2, 1], torch.tensor([6, 7], device=device), rtol=0, atol=0)
++    torch.testing.assert_close(table[shard, local], expected, rtol=0, atol=0)
++
++    # The published dense layer 0 crosses the first shard's padding and ends in shard 127.
++    published = ple_ngram_hash(
++        torch.tensor([228178, 226340, 17545], device=device),
++        torch.tensor([0, 1, 2, 3], device=device),
++        torch.tensor([[_EOS, 22], [_EOS, 59], [_EOS, 42]], device=device),
++        layout,
++    )
++    rows = published[(0, 1, 2), (0, 0, 15)]
++    shard_rows, physical_stride = 1_250_028, 1_250_304
++    shard = rows // shard_rows
++    local = rows % shard_rows
++    physical_rows = shard * physical_stride + local
++    expected = torch.tensor(
++        [
++            [1_250_027, 0, 1_250_027, 1_250_027],
++            [1_250_028, 1, 0, 1_250_304],
++            [160_003_085, 127, 1_249_529, 160_038_137],
++        ],
++        device=device,
++    )
++    torch.testing.assert_close(
++        torch.stack((rows, shard, local, physical_rows), dim=1), expected, rtol=0, atol=0
++    )
+diff --git a/tools/validation/models/qwen4_ple_hash_device_nodes.txt b/tools/validation/models/qwen4_ple_hash_device_nodes.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..6dbc1e604f90526066fb02b18ae1ed9f3944d190
+--- /dev/null
++++ b/tools/validation/models/qwen4_ple_hash_device_nodes.txt
+@@ -0,0 +1,10 @@
++tests/models/qwen4/test_ple_ngram_hash.py::test_nonzero_dense_layer_layout[cuda]
++tests/models/qwen4/test_ple_ngram_hash.py::test_published_layout_and_rows[cuda]
++tests/models/qwen4/test_ple_ngram_hash.py::test_signed_wrap_and_nonnegative_remainder[cuda]
++tests/models/qwen4/test_ple_ngram_hash.py::test_eos_caps_history_and_current_eos_can_see_previous_tokens[cuda]
++tests/models/qwen4/test_ple_ngram_hash.py::test_empty_packed_segments_own_no_rows[cuda]
++tests/models/qwen4/test_ple_ngram_hash.py::test_raw_image_and_video_ids_cross_chunk_boundaries[cuda]
++tests/models/qwen4/test_ple_ngram_hash.py::test_prefix_history_keeps_the_last_two_raw_ids[cuda]
++tests/models/qwen4/test_ple_ngram_hash.py::test_packed_history_matches_decode[cuda]
++tests/models/qwen4/test_ple_ngram_hash.py::test_rejects_invalid_tensor_metadata[cuda]
++tests/models/qwen4/test_ple_ngram_hash.py::test_shard_rows_match_unsharded_head_columns[cuda]
+diff --git a/tools/validation/models/qwen4_ple_hash_witness.py b/tools/validation/models/qwen4_ple_hash_witness.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf07a05b63607a0c84c3472daba30e265527486c
+--- /dev/null
++++ b/tools/validation/models/qwen4_ple_hash_witness.py
+@@ -0,0 +1,134 @@
++# SPDX-License-Identifier: Apache-2.0
++# Copyright (c) 2026 RL-Kernel Contributors
++
++"""Replay the published QW4-10 packed case and record exact rows and device activity."""
++
++import hashlib
++import json
++import platform
++import runpy
++import sys
++from itertools import accumulate, chain
++from pathlib import Path
++
++import torch
++
++from rl_engine.models.qwen4.ple import PleHashLayout, ple_ngram_hash
++
++root = Path.cwd()
++expected_device, output_dir = sys.argv[1:]
++out = Path(output_dir)
++out.mkdir(parents=True, exist_ok=True)
++source = Path(ple_ngram_hash.__code__.co_filename).resolve()
++assert source == root / "rl_engine/models/qwen4/ple.py", source
++assert torch.cuda.is_available(), "PyTorch device unavailable"
++
++device = torch.device("cuda:0")
++name = torch.cuda.get_device_name(device)
++capability = torch.cuda.get_device_capability(device)
++arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", None)
++environment = {
++    "python": sys.version,
++    "platform": platform.platform(),
++    "torch": torch.__version__,
++    "torch_git_version": torch.version.git_version,
++    "torch_cxx11_abi": torch.compiled_with_cxx11_abi(),
++    "torch_cuda": torch.version.cuda,
++    "torch_hip": torch.version.hip,
++    "name": name,
++    "capability": capability,
++    "gcnArchName": arch,
++    "entry_point": f"{ple_ngram_hash.__module__}.{ple_ngram_hash.__name__}",
++    "source": str(source),
++    "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
++}
++(out / "environment.json").write_text(json.dumps(environment, indent=2) + "\n")
++if expected_device in ("RTX 3050 Ti", "H100"):
++    assert torch.version.cuda and not torch.version.hip and expected_device in name, environment
++    assert capability == {"RTX 3050 Ti": (8, 6), "H100": (9, 0)}[expected_device], environment
++else:
++    assert expected_device in ("MI350X", "MI355X"), expected_device
++    assert torch.version.hip and not torch.version.cuda, environment
++    assert arch and arch.split(":")[0] == "gfx950", environment
++    # Some AMD runtime versions expose the ASIC name in place of the marketing name.
++    # The device inventory is also required to distinguish the two gfx950 SKUs.
++    for sku in ("MI350X", "MI355X"):
++        if sku in name.upper():
++            assert sku == expected_device, environment
++
++cases = runpy.run_path("tests/models/qwen4/test_ple_ngram_hash.py")
++eos, img, vid = (cases[key] for key in ("_EOS", "_IMAGE", "_VIDEO"))
++requests = ((13, img, img, 17, eos, 19, 23), (), (248319, vid, 29), (37,))
++windows = []
++for request in requests:
++    history = (eos, eos) + request
++    for index, token in enumerate(request):
++        older, previous = history[index : index + 2]
++        windows.append((token, previous, eos if previous == eos else older))
++expected = torch.tensor(
++    cases["_oracle_rows"](windows, cases["_PUBLISHED_MULTIPLIERS"], cases["_PUBLISHED_PRIMES"]),
++    dtype=torch.int64,
++)
++layout = PleHashLayout.from_config(
++    vocab_size=248320,
++    eos_token_id=eos,
++    ngram_vocab_size_base=10_000_000,
++    ple_layer_index=0,
++    device=device,
++)
++ids = torch.tensor(list(chain.from_iterable(requests)), device=device)
++offsets = torch.tensor(list(accumulate(map(len, requests), initial=0)), device=device)
++previous2 = torch.full((len(requests), 2), eos, device=device)
++
++activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
++with torch.profiler.profile(activities=activities) as profile:
++    with torch.profiler.record_function("QW4-10 ple_ngram_hash"):
++        rows = ple_ngram_hash(ids, offsets, previous2, layout)
++    torch.cuda.synchronize(device)
++assert rows.device == device and rows.dtype == torch.int64 and rows.is_contiguous()
++assert rows.shape == expected.shape == (11, 16)
++actual = rows.cpu()
++trace_path = out / "trace.json"
++profile.export_chrome_trace(str(trace_path))
++events = json.loads(trace_path.read_text())["traceEvents"]
++kernels = sum(event.get("cat") == "kernel" for event in events)
++aten_ops = {event["name"] for event in events if event.get("cat") == "cpu_op"}
++actual_rows = actual.tolist()
++expected_rows = expected.tolist()
++
++
++def row_sha256(values):
++    # Canonical row-major little-endian signed int64 bytes.
++    raw = b"".join(value.to_bytes(8, "little", signed=True) for row in values for value in row)
++    return hashlib.sha256(raw).hexdigest()
++
++
++result = {
++    "fixture": "published packed requests",
++    "device": str(rows.device),
++    "shape": list(rows.shape),
++    "dtype": str(rows.dtype),
++    "contiguous": rows.is_contiguous(),
++    "mismatch_count": (actual != expected).sum().item(),
++    "sha256": row_sha256(actual_rows),
++    "oracle_sha256": row_sha256(expected_rows),
++    "kernel_events": kernels,
++    "rows": actual_rows,
++    "expected_rows": expected_rows,
++}
++(out / "exact.json").write_text(json.dumps(result, indent=2) + "\n")
++print(
++    json.dumps(
++        {key: value for key, value in result.items() if key not in ("rows", "expected_rows")}
++    )
++)
++assert result["mismatch_count"] == 0, result
++assert result["sha256"] == "bed802c8ac13760993eefde708d08f2a717081c5c6596f061a1dab6fcea9f04e"
++assert {
++    "aten::searchsorted",
++    "aten::index",
++    "aten::mul",
++    "aten::bitwise_xor",
++    "aten::remainder",
++} <= aten_ops, aten_ops
++assert kernels, "Profiler trace contains no device kernel events"

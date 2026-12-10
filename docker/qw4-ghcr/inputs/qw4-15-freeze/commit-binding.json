@@ -1,0 +1,41 @@
+{
+  "base": "c7094a66187455b1e4bae61d20cdd701f31120d8",
+  "head": "9aa341ecc3fa30825950cc879c9ff1fcfe64e80f",
+  "tree": "bc40607fe73b2d1dd7c0749a49f1e055a6aa884b",
+  "branch": "feat/rfc923-qw4-15-gdn-gated-norm",
+  "commits_in_order": [
+    "1ecc7e002d718aa112ba73674ba8bcd7f704959f",
+    "8bd7eeaf49731b5040c23064d7fee0a96149e308",
+    "20b3e2ec05ba1fc533991b7ef2a09ced86ffd1dd",
+    "9aa341ecc3fa30825950cc879c9ff1fcfe64e80f"
+  ],
+  "diff": {
+    "modified": 15,
+    "added": 16,
+    "insertions": 2948,
+    "deletions": 30
+  },
+  "artifacts_sha256": {
+    "candidate.patch": "690c06b574a5e2ef08aaf382237e709bc661f2b89f5c08cac083de4cd1d72a27",
+    "candidate.sha256": "b825b7ce1ab6f908ddbdbee81b5bf0ba5c1dcb3e42a50759e0f9107b2f75874b",
+    "source-dependencies.sha256": "4544508f0db072f41a6c6434dabec696922740a4d11324d1e5c941ec203672b2",
+    "local-evidence.tar.gz": "03caa32b4a94eafaa1bd1134141d4718a4b4af9027bd7b6682d3a7dd88762b0a",
+    "evidence-audit.json": "72051f09305e95989ecd2d9527c98cee3d0e91b4dfb9bb6e042f9543f6146349",
+    "evidence-contents.sha256": "9148992aa27973873f49b8e0291e2cd3588fc28e4f139aca49c0dc9d275fb6c4"
+  },
+  "evidence_binding": "Documentation-only successor. All executable sources, tests, fixtures and build inputs are identical to the evidence-source head.",
+  "gpu_qualification": "Full pre-rebase operator qualification planned for H100 and gfx950, subject to environment and available time. Final staging-based evidence is pending on both platforms.",
+  "post_919_rebase_old_base": "c7094a66187455b1e4bae61d20cdd701f31120d8",
+  "post_919_rebase_old_tip": "9aa341ecc3fa30825950cc879c9ff1fcfe64e80f",
+  "evidence_source_head": "20b3e2ec05ba1fc533991b7ef2a09ced86ffd1dd",
+  "maintainer_decision": "https://github.com/RL-Align/RL-Kernel/issues/923#issuecomment-7544812085",
+  "publication": {
+    "repository": "hongleng/RL-Kernel",
+    "ref": "refs/heads/feat/rfc923-qw4-15-gdn-gated-norm",
+    "verified_head": "9aa341ecc3fa30825950cc879c9ff1fcfe64e80f",
+    "url": "https://github.com/hongleng/RL-Kernel/tree/feat/rfc923-qw4-15-gdn-gated-norm",
+    "staging_at_publication": "e1bc08e36b66bb6c202cbe7f6a16cd0db7b9081f",
+    "upstream_pr_count_at_verification": 0,
+    "fork_workflow_runs_at_verification": 0
+  }
+}

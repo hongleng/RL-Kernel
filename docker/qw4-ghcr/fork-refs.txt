@@ -1,0 +1,3 @@
+27eb25c1f3268a93dcc04408565d773debd5ec4c	refs/heads/feat/rfc923-qw4-10-ple-hash
+db91d6d894eb255a61923ea1daff247908f9545a	refs/heads/feat/rfc923-qw4-12-hc-combine-norm
+9aa341ecc3fa30825950cc879c9ff1fcfe64e80f	refs/heads/feat/rfc923-qw4-15-gdn-gated-norm
