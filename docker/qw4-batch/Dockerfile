@@ -1,11 +1,14 @@
 # syntax=docker/dockerfile:1.7
 FROM docker.io/pytorch/pytorch@sha256:ecf410deda7667de18e6cf3d98ee639d848dc83d5ae7dc1419a758155fa16ccd AS cuda-env
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    git g++ ca-certificates tzdata binutils \
+    git g++ python3-venv tzdata binutils \
     && (command -v nsys || DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cuda-nsight-systems-12-6=12.6.3-1) \
+    && test -s /etc/ssl/certs/ca-certificates.crt \
     && rm -rf /var/lib/apt/lists/*
 COPY tools/requirements.txt /tmp/qw4-requirements.txt
-RUN --mount=type=cache,target=/root/.cache/pip python -m pip install -r /tmp/qw4-requirements.txt
+RUN python -m venv --system-site-packages /opt/qw4-venv
+ENV PATH=/opt/qw4-venv/bin:$PATH
+RUN --mount=type=cache,target=/root/.cache/pip python -m pip --disable-pip-version-check install -r /tmp/qw4-requirements.txt
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 TZ=UTC
 
 FROM cuda-env AS native12
@@ -37,10 +40,11 @@ CMD ["sleep", "infinity"]
 
 FROM docker.io/rocm/pytorch@sha256:a68ea05633759a7e33b7542321fc9df542bfe8f93e33bddc499099e20bd2b1c3 AS gfx950
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    git ca-certificates tzdata binutils \
+    git tzdata binutils \
+    && test -s /etc/ssl/certs/ca-certificates.crt \
     && rm -rf /var/lib/apt/lists/*
 COPY tools/requirements.txt /tmp/qw4-requirements.txt
-RUN --mount=type=cache,target=/root/.cache/pip python -m pip install -r /tmp/qw4-requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip python -m pip --disable-pip-version-check install -r /tmp/qw4-requirements.txt
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 TZ=UTC
 WORKDIR /opt/qw4
 COPY tools tools

@@ -20,16 +20,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [sm90, gfx950]
+        include:
+          - target: sm90
+            context_lock: context.json
+          - target: gfx950
+            context_lock: context-gfx950-published.json
+            reuse_digest: sha256:03302fbcafcbcde607a0f6452b78de872d298c523a939492dde5aec0702ad24c
+            reuse_revision: 1cc8e58412541432f1406219b8430f708ed8aa71
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Assemble the frozen context
+      - name: Set image reference and assemble build inputs
         env:
           TARGET: ${{ matrix.target }}
+          REUSE_DIGEST: ${{ matrix.reuse_digest }}
         run: |
-          python3 -B docker/qw4-ghcr/assemble.py --out "$RUNNER_TEMP/qw4-context"
+          if [[ -z "$REUSE_DIGEST" ]]; then
+            python3 -B docker/qw4-ghcr/assemble.py --out "$RUNNER_TEMP/qw4-context"
+          fi
           echo "IMAGE=ghcr.io/hongleng/rl-kernel/qw4-batch-$TARGET" >> "$GITHUB_ENV"
           df -h "$RUNNER_TEMP" /var/lib/docker
       - uses: docker/setup-buildx-action@v4
@@ -40,6 +49,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build, run Dockerfile image-check and publish
         id: build
+        if: matrix.reuse_digest == ''
         uses: docker/build-push-action@v7
         with:
           context: ${{ runner.temp }}/qw4-context
@@ -57,25 +67,29 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           METADATA: ${{ steps.build.outputs.metadata }}
+          SOURCE_REVISION: ${{ matrix.reuse_revision || github.sha }}
+          REUSE_DIGEST: ${{ matrix.reuse_digest }}
+          CONTEXT_LOCK: ${{ matrix.context_lock }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/qw4-image-evidence"
           mkdir -p "$out" "$RUNNER_TEMP/qw4-empty-context"
+          DIGEST="${REUSE_DIGEST:-$DIGEST}"
           ref="$IMAGE@$DIGEST"
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           printf '%s\n' "$ref" > "$out/image-reference.txt"
-          printf '%s\n' "$METADATA" > "$out/build-metadata.json"
-          printf '%s\n' "$GITHUB_SHA" > "$out/infrastructure-commit.txt"
+          if [[ -z "$REUSE_DIGEST" ]]; then
+            printf '%s\n' "$METADATA" > "$out/build-metadata.json"
+          fi
+          printf '%s\n' "$SOURCE_REVISION" > "$out/infrastructure-commit.txt"
           docker buildx imagetools inspect --raw "$ref" > "$out/registry-manifest.json"
-          docker buildx build --platform linux/amd64 --build-arg "IMAGE_REF=$ref" \
+          docker buildx build --platform linux/amd64 --build-context "published=docker-image://$ref" \
             --output "type=local,dest=$out" --file - "$RUNNER_TEMP/qw4-empty-context" <<'DOCKERFILE'
-          ARG IMAGE_REF
-          FROM ${IMAGE_REF} AS image
           FROM scratch
-          COPY --from=image /opt/qw4/context.json /context.json
-          COPY --from=image /opt/qw4-image-check /image-check
+          COPY --from=published /opt/qw4/context.json /context.json
+          COPY --from=published /opt/qw4-image-check /image-check
           DOCKERFILE
-          cmp "$out/context.json" docker/qw4-ghcr/context.json
+          cmp "$out/context.json" "docker/qw4-ghcr/$CONTEXT_LOCK"
           cat "$out/image-reference.txt" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: always()

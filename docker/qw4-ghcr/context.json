@@ -4,7 +4,7 @@
     "sm90": "docker.io/pytorch/pytorch@sha256:ecf410deda7667de18e6cf3d98ee639d848dc83d5ae7dc1419a758155fa16ccd"
   },
   "files": {
-    "Dockerfile": "3c7eaaa1f7cd52e009ffbe11ad8472a3faf8c1cac70ebcc60b3f6f04c969440f",
+    "Dockerfile": "1f2fe691dd1f99d9dd5839d2c3c5e726df068574ca674be0133f94610ea584e9",
     "fork-refs.txt": "abf07ce119eeb264181cc7bc1edc560d310b0fc899659c6580525512698308fa",
     "inputs/fixtures/bf16-t257/fixture.pt": "2795b2cbf994307fc42141221457a1b71c053988812e71b1c141ec28524e025e",
     "inputs/fixtures/bf16-t257/input-manifest.json": "1a905993b5e27bc9b11785c4c7f6f8dfa886ac50ce91266e7b37ab81a7f30bd2",
@@ -47,7 +47,7 @@
     "inputs/qw4-15-freeze/evidence-contents.sha256": "9148992aa27973873f49b8e0291e2cd3588fc28e4f139aca49c0dc9d275fb6c4",
     "inputs/qw4-15-freeze/package.sha256": "bfbd38974c24e23d4247b242e0e83b19c6e4a9ebd2db8cbd46a24847325bc08f",
     "inputs/qw4-15-freeze/source-dependencies.sha256": "4544508f0db072f41a6c6434dabec696922740a4d11324d1e5c941ec203672b2",
-    "tools/Dockerfile": "3c7eaaa1f7cd52e009ffbe11ad8472a3faf8c1cac70ebcc60b3f6f04c969440f",
+    "tools/Dockerfile": "1f2fe691dd1f99d9dd5839d2c3c5e726df068574ca674be0133f94610ea584e9",
     "tools/common.py": "e06836fe0d29d1f36e0ee49a171afca42a73c782cc4301c5340d3a4e16a46338",
     "tools/evidence.py": "97f67874ef81c52ae212057b7df4f7a25a0c764915dd504d6f12bb2dce2a17fb",
     "tools/isolate/sitecustomize.py": "9d2fe86d1e4bbd22e8c419813576f96350a70d2fb66f6311f9b654e3d2a01a24",

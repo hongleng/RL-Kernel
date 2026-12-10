@@ -16,7 +16,7 @@ from run import check_context  # noqa: E402
 
 def assemble(out, cache):
     require(
-        sha(HERE / "context.json") == "0ecfffece481dedfe63ce4b674435b6627757ee3d13923e2da20cedc0548a89e",
+        sha(HERE / "context.json") == "1df315a321fb297f5afcac42f96f33400a9f7a58359c435a2cdb9f6373638004",
         "QW4 context lock differs",
     )
     out.mkdir(parents=True)
