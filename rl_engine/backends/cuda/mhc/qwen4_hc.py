@@ -11,6 +11,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from rl_engine.backends.shared.triton.gemm.det_gemm import _det_gemm_fp32_kernel
+from rl_engine.backends.shared.triton.model_specific.qwen4.hc import _hc_update_row
 from rl_engine.reference.mhc.qwen4_hc import HIDDEN, STREAMS, WIDTH, write_back_vjp
 
 _EPILOGUE_TILE = 512
@@ -162,6 +163,11 @@ def gate_mix_cuda(x, logits, *, launch_pdl=False):
 
 
 @triton.jit
+def _injection_gain(logits, hc: tl.constexpr):
+    return 2.0 * tl.sigmoid(logits / hc)
+
+
+@triton.jit
 def _write_back(
     residual,
     block,
@@ -177,6 +183,7 @@ def _write_back(
     HC: tl.constexpr = STREAMS,
     BLOCK: tl.constexpr = _EPILOGUE_TILE,
     launch_pdl: tl.constexpr = False,
+    precomputed_gain: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -190,8 +197,11 @@ def _write_back(
         value = r + update[None, :]
     else:
         logits = tl.load(injection + row * i_row + stream * i_col).to(tl.float32)
-        gain = 2.0 * tl.sigmoid(logits / HC)
-        value = tl.fma(update[None, :], gain[:, None], r)
+        if precomputed_gain:
+            value = _hc_update_row(r, update[None, :], logits[:, None])
+        else:
+            gain = _injection_gain(logits, HC)
+            value = tl.fma(update[None, :], gain[:, None], r)
     tl.store(out + row * (H * HC) + offset, value)
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()

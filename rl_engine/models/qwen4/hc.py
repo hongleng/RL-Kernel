@@ -36,6 +36,34 @@ def _residual_update_vjp(d, pending, alpha, reduce_hidden):
     return d.bfloat16(), dpending.to(pending.dtype), dalpha
 
 
+def _norm_torch(residual_next, weight, eps):
+    x = residual_next.float()
+    rstd = (x.square().mean(dim=-1, keepdim=True) + eps).rsqrt()
+    return ((x * rstd) * (1.0 + weight.float())).bfloat16(), rstd
+
+
+def _norm_vjp(residual_next, rstd, weight, grad_norm, reduce_hidden, eps):
+    x = residual_next.float()
+    rms_scaled = x * rstd
+    grad_norm = grad_norm.float()
+    scaled = grad_norm * (1.0 + weight.float())
+
+    # Pull out the parallel component so its small epsilon term survives.
+    projection = reduce_hidden(scaled * rms_scaled, mean=True)
+    coefficient = projection * rstd
+    # A 16-bit significand times the widened BF16 input fits exactly in FP32.
+    coefficient = (coefficient.view(torch.int32) & ~0xFF).view(torch.float32)
+    parallel = coefficient * x
+    remainder = scaled - parallel
+    remainder_projection = reduce_hidden(remainder * rms_scaled, mean=True)
+    eps_fraction = (eps * rstd) * rstd
+    norm_vjp = (
+        (remainder - rms_scaled * remainder_projection) + parallel * eps_fraction
+    ) * rstd
+    dweight = reduce_rows_fp32(grad_norm * rms_scaled).to(weight.dtype)
+    return norm_vjp, dweight
+
+
 def _resolve_provider(residual: torch.Tensor, provider: str) -> str:
     if provider not in ("unfused", "fused"):
         raise ValueError("provider must be 'unfused' or 'fused'")
@@ -136,9 +164,7 @@ class _HCCombineNorm(torch.autograd.Function):
             )
         else:
             ctx.reduce_hidden = _reduce_hidden_torch
-            x = residual_next.float()
-            rstd = (x.square().mean(dim=-1, keepdim=True) + eps).rsqrt()
-            normalized = ((x * rstd) * (1.0 + weight.float())).bfloat16()
+            normalized, rstd = _norm_torch(residual_next, weight, eps)
         ctx.save_for_backward(residual_next, rstd, pending, alpha, weight)
         return residual_next, normalized
 
@@ -162,25 +188,10 @@ class _HCCombineNorm(torch.autograd.Function):
         dresidual = grad_next.float() if grad_next is not None else None
         dweight = torch.zeros_like(weight) if grad_norm is None else None
         if grad_norm is not None:
-            x = residual_next.float()
-            rms_scaled = x * rstd
-            grad_norm = grad_norm.float()
-            scaled = grad_norm * (1.0 + weight.float())
-
-            # Pull out the parallel component so its small epsilon term survives.
-            projection = reduce_hidden(scaled * rms_scaled, mean=True)
-            coefficient = projection * rstd
-            # A 16-bit significand times the widened BF16 input fits exactly in FP32.
-            coefficient = (coefficient.view(torch.int32) & ~0xFF).view(torch.float32)
-            parallel = coefficient * x
-            remainder = scaled - parallel
-            remainder_projection = reduce_hidden(remainder * rms_scaled, mean=True)
-            eps_fraction = (ctx.eps * rstd) * rstd
-            norm_vjp = (
-                (remainder - rms_scaled * remainder_projection) + parallel * eps_fraction
-            ) * rstd
+            norm_vjp, dweight = _norm_vjp(
+                residual_next, rstd, weight, grad_norm, reduce_hidden, ctx.eps
+            )
             dresidual = norm_vjp if dresidual is None else dresidual + norm_vjp
-            dweight = reduce_rows_fp32(grad_norm * rms_scaled).to(weight.dtype)
 
         if pending is not None:
             dr, du, dalpha = _residual_update_vjp(dresidual, pending, alpha, reduce_hidden)

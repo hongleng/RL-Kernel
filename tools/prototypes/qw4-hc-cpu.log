@@ -1,0 +1,40 @@
+2.12.1+cu126 cpu
+witness gain 1.1872185468673706 0x3f97f6c7
+A updated residual (0, 0, 0) -6.34193e-05 0xb885 vs -6.38962e-05 0xb886 abs=4.76837158e-07 count=1 oracle=-6.3630752265453339e-05
+BF16 midpoint even endpoints [1.0, 1.015625]
+A stream fixed vs Torch bitwise equal
+B/C stream left vs tree (0, 0) 1 0x3f80 vs 0 0x0000 abs=1 count=1 oracle=2
+A stream fixed vs Torch bitwise equal
+B/C stream left vs tree (0, 0) 1 0x3f80 vs 0 0x0000 abs=1 count=1 oracle=2
+stream order [100000000.0, -100000000.0, 1, 1] left 2.0 tree 2.0 FP64 2.0
+stream order [1, 1, 100000000.0, -100000000.0] left 0.0 tree 2.0 FP64 2.0
+A hidden H2048 vs Torch bitwise equal
+B hidden vs serial witness (0, 0) 2 0x40000000 vs 1 0x3f800000 abs=1 count=1 oracle=2
+gain VJP chain vs regrouped (0, 0) -17.25 0xc18a vs -17.125 0xc189 abs=0.125 count=1 oracle=-17.187499374722407
+A standalone random FP64 max absolute errors {'updated': 0.000244140625, 'normalized': 0.012764331733330359, 'dResidual': 0.01558668594157897, 'dBlock': 0.029546207953327297, 'dGain': 2.138872694956717e-05, 'dLogits': 0.027972194156944852, 'dWeight': 3.360718088263326e-05}
+B fixed random FP64 max absolute errors {'updated': 0.0, 'normalized': 0.012764331733330359, 'dResidual': 0.01558668594157897, 'dBlock': 0.029546207953327297, 'dGain': 2.138872694956717e-05, 'dLogits': 0.027972194156944852, 'dWeight': 1.2855202813355504e-06}
+C tree random FP64 max absolute errors {'updated': 0.0, 'normalized': 0.012764331733330359, 'dResidual': 0.01558668594157897, 'dBlock': 0.029546207953327297, 'dGain': 2.138872694956717e-05, 'dLogits': 0.027972194156944852, 'dWeight': 1.2855202813355504e-06}
+A vs B random updated (2, 2, 1125) -0.0561523 0xbd66 vs -0.0563965 0xbd67 abs=0.000244140625 count=1 oracle=-0.056396484375
+A vs B random normalized (2, 2, 1125) -0.0395508 0xbd22 vs -0.0397949 0xbd23 abs=0.000244140625 count=1 oracle=-0.039833580650750086
+A vs B random dResidual bitwise equal
+A vs B random dBlock bitwise equal
+B vs C random dBlock bitwise equal
+A vs B random dGain (2, 2) 8.79007 0x410ca421 vs 8.79009 0x410ca434 abs=1.8119812e-05 count=1 oracle=8.7900840539575817
+A vs B random dLogits bitwise equal
+A vs B random dWeight (2, 1125) 2.25906 0x40109460 vs 2.25902 0x401093d3 abs=3.36170197e-05 count=1 oracle=2.2590224841277111
+same D A vs B stream bitwise equal
+same D A vs B hidden bitwise equal
+random packed all applicable fields exact
+strided all applicable fields exact
+empty all applicable fields exact
+unit gain update all applicable fields exact
+no pending all applicable fields exact
+packed vs split exact, including canonical weight fold and C dBlock
+joint vs BF16 split updated bitwise equal
+joint vs BF16 split normalized bitwise equal
+joint vs BF16 split dResidual (0, 0, 4) 0.208984 0x3e56 vs 0.210938 0x3e58 abs=0.001953125 count=10888 oracle=0.20943240075867842
+joint vs BF16 split dBlock (0, 0) -0.527344 0xbf07 vs -0.53125 0xbf08 abs=0.00390625 count=4638 oracle=-0.5284836586188506
+joint vs BF16 split dGain (0, 0) -60.9183 0xc273ac4a vs -60.7723 0xc27316cf abs=0.14597702 count=20 oracle=-60.918255017248406
+joint vs BF16 split dLogits (0, 0) -7.625 0xc0f4 vs -7.59375 0xc0f3 abs=0.03125 count=11 oracle=-7.6139427214057678
+joint vs BF16 split dWeight bitwise equal
+minimal joint vs actual split dBlock (0, 0) 0.00300598 0x3b45 vs 0 0x0000 abs=0.00300598145 count=1 oracle=0.0030045121801469676

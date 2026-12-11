@@ -1,0 +1,44 @@
+2.12.1+cu126 cuda _CudaDeviceProperties(name='NVIDIA GeForce RTX 3050 Ti Laptop GPU', major=8, minor=6, total_memory=4095MB, multi_processor_count=20, uuid=cef2c1cc-276c-142a-b48d-a267ac5bbfbb, pci_bus_id=1, pci_device_id=0, pci_domain_id=0, L2_cache_size=2MB)
+witness gain 1.1872185468673706 0x3f97f6c7
+A updated residual bitwise equal
+BF16 midpoint even endpoints [1.0, 1.015625]
+A stream fixed vs Torch bitwise equal
+B/C stream left vs tree (0, 0) 1 0x3f80 vs 0 0x0000 abs=1 count=1 oracle=2
+A stream fixed vs Torch bitwise equal
+B/C stream left vs tree (0, 0) 1 0x3f80 vs 0 0x0000 abs=1 count=1 oracle=2
+stream order [100000000.0, -100000000.0, 1, 1] left 2.0 tree 2.0 FP64 2.0
+stream order [1, 1, 100000000.0, -100000000.0] left 0.0 tree 2.0 FP64 2.0
+A hidden H2048 vs Torch (0, 0) 1 0x3f800000 vs 2 0x40000000 abs=1 count=1 oracle=2
+B hidden vs serial witness bitwise equal
+gain VJP chain vs regrouped (0, 0) -17.25 0xc18a vs -17.125 0xc189 abs=0.125 count=1 oracle=-17.187499374722407
+random actual inline write-back matches materialized Triton gain; joint exact
+A standalone random FP64 max absolute errors {'updated': 0.00390625, 'normalized': 0.01276433173332947, 'dResidual': 0.01558668594157897, 'dBlock': 0.029546207953329073, 'dGain': 0.0011306498472976045, 'dLogits': 0.0279721941569413, 'dWeight': 0.0022436111381454182}
+B fixed random FP64 max absolute errors {'updated': 0.0, 'normalized': 0.01276433173332947, 'dResidual': 0.01558668594157897, 'dBlock': 0.029546207953329073, 'dGain': 2.3395381809621085e-05, 'dLogits': 0.0279721941569413, 'dWeight': 1.2121067998194235e-06}
+C tree random FP64 max absolute errors {'updated': 0.0, 'normalized': 0.01276433173332947, 'dResidual': 0.01558668594157897, 'dBlock': 0.029546207953329073, 'dGain': 2.3395381809621085e-05, 'dLogits': 0.0279721941569413, 'dWeight': 1.2121067998194235e-06}
+A vs B random updated (2, 2, 1125) -0.0561523 0xbd66 vs -0.0563965 0xbd67 abs=0.000244140625 count=4 oracle=-0.056396484375
+A vs B random normalized (2, 2, 1125) -0.0395508 0xbd22 vs -0.0397949 0xbd23 abs=0.000244140625 count=4 oracle=-0.039833580650750086
+A vs B random dResidual bitwise equal
+A vs B random dBlock bitwise equal
+B vs C random dBlock bitwise equal
+A vs B random dGain (0, 1) 1.73127 0x3fdd9a40 vs 1.73128 0x3fdd9a90 abs=9.53674316e-06 count=12 oracle=1.7312790823899711
+A vs B random dLogits bitwise equal
+A vs B random dWeight (2, 1125) 2.25906 0x40109460 vs 2.25902 0x401093d3 abs=3.36170197e-05 count=1530 oracle=2.2590224841277107
+same D A vs B stream bitwise equal
+same D A vs B hidden (0, 1) 1.73127 0x3fdd9a40 vs 1.73128 0x3fdd9a90 abs=9.53674316e-06 count=12 oracle=1.7312747592231972
+random packed all applicable fields exact
+strided all applicable fields exact
+empty all applicable fields exact
+unit gain update all applicable fields exact
+no pending all applicable fields exact
+packed vs split exact, including canonical weight fold and C dBlock
+joint vs BF16 split updated bitwise equal
+joint vs BF16 split normalized bitwise equal
+joint vs BF16 split dResidual (0, 0, 4) 0.208984 0x3e56 vs 0.210938 0x3e58 abs=0.001953125 count=10889 oracle=0.20943240075867842
+joint vs BF16 split dBlock (0, 0) -0.527344 0xbf07 vs -0.53125 0xbf08 abs=0.00390625 count=4638 oracle=-0.52848365861885038
+joint vs BF16 split dGain (0, 0) -60.9183 0xc273ac4a vs -60.7723 0xc27316cf abs=0.14597702 count=20 oracle=-60.918255017248384
+joint vs BF16 split dLogits (0, 0) -7.625 0xc0f4 vs -7.59375 0xc0f3 abs=0.03125 count=11 oracle=-7.6139427214057651
+joint vs BF16 split dWeight bitwise equal
+minimal joint vs actual split dBlock (0, 0) 0.00300598 0x3b45 vs 0 0x0000 abs=0.00300598145 count=1 oracle=0.0030045121801469676
+Torch vs Triton FP32 gain (0, 0) 0.0948517 0x3dc241a2 vs 0.0948518 0x3dc241a3 abs=7.4505806e-09 count=143 oracle=0.094851746355133562
+Torch vs Triton gain after cancellation update bitwise equal
+Triton materialized gain and actual inline write-back exact on gain sweep
