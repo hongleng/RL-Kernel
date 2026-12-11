@@ -1,0 +1,6 @@
+FROM ghcr.io/hongleng/rl-kernel/qw4-batch-gfx950@sha256:03302fbcafcbcde607a0f6452b78de872d298c523a939492dde5aec0702ad24c
+WORKDIR /opt/qw4
+COPY tools/ /opt/qw4/tools/
+COPY inputs/ /opt/qw4/inputs/
+COPY context.json /opt/qw4/context.json
+RUN TZ=UTC python -B tools/run.py image-check --platform gfx950 --out /opt/qw4-image-check-recovery

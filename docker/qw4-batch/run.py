@@ -364,11 +364,12 @@ def replay15(work, root, provider, runtime):
             name=f"ws1-{case}.log",
         )
         frozen = fixture.with_name("input-manifest.json")
-        verify_checker(
-            out, provider, runtime.get("native"), load(frozen) if frozen.exists() else None
-        )
-        if frozen.exists():
-            shutil.copy2(frozen, out / "input-manifest.json")
+        verify_checker(out, provider, runtime.get("native"), load(frozen))
+        shutil.copy2(frozen, out / "input-manifest.json")
+        if provider != "pytorch":
+            gold = fixture.with_name("frozen-gold.pt")
+            shutil.copy2(gold, out / gold.name)
+            verify_frozen_gold(out, load(frozen))
 
 
 def verify_checker(out, provider, native, frozen=None):
@@ -377,9 +378,14 @@ def verify_checker(out, provider, native, frozen=None):
     if frozen is not None:
         require(
             receipt["inputs"] == frozen["inputs"]
-            and receipt["gold_tensors"] == frozen["gold_tensors"],
-            f"{out}: CPU fixture or gold tensors differ from the freeze",
+            and receipt["gold_source_sha256"] == frozen["gold_source_sha256"],
+            f"{out}: fixture or gold source differs from the freeze",
         )
+        if provider == "pytorch":
+            require(
+                receipt["gold_tensors"] == frozen["gold_tensors"],
+                f"{out}: CPU gold tensors differ from the freeze",
+            )
     require(
         receipt["fallback"] is False
         and receipt["requested_provider"] == receipt["actual_provider"] == provider,
@@ -427,6 +433,65 @@ def verify_checker(out, provider, native, frozen=None):
             and native["sha256"] == observed["sha256"],
             "checker loaded a different CUDA binary",
         )
+
+
+def verify_frozen_gold(out, frozen):
+    from hashlib import sha256
+
+    import torch
+
+    gold_path = out / "frozen-gold.pt"
+    gold = torch.load(gold_path, map_location="cpu", weights_only=True)
+    actual = torch.load(out / "candidate.pt", map_location="cpu", weights_only=True)
+    names = ("y", "x", "z", "weight")
+    require(set(names) == gold.keys() == actual.keys(), "invalid replay tensor keys")
+    report = load(out / "checker.json")
+    (candidate,) = report["candidates"]
+    (case,) = candidate["cases"]
+    comparisons = {}
+    for index, (name, check) in enumerate(zip(names, case["outputs"], strict=True)):
+        reference = gold[name]
+        data = reference.contiguous().view(torch.uint8).numpy().tobytes()
+        require(
+            frozen["gold_tensors"][name]
+            == {
+                "sha256": sha256(data).hexdigest(),
+                "shape": list(reference.shape),
+                "dtype": str(reference.dtype),
+            },
+            f"{out}: frozen CPU tensor hash or metadata differs for {name}",
+        )
+        require(
+            actual[name].shape == reference.shape
+            and list(reference.shape) == check["shape"]
+            and str(actual[name].dtype) == check["candidate_dtype"]
+            and str(reference.dtype) == check["gold_dtype"]
+            and check["output_index"] == index
+            and check["message"] == ("" if index == 0 else f"gradient:{name}")
+            and check["judgment"] == ("forward_accuracy" if index == 0 else "gradient_accuracy")
+            and check["passed"] is True,
+            f"{out}: inconsistent WS1 judgment for {name}",
+        )
+        lhs, rhs = actual[name].float(), reference.float()
+        atol, rtol = check["atol"], check["rtol"]
+        comparisons[name] = {
+            "passed": torch.allclose(lhs, rhs, atol=atol, rtol=rtol),
+            "atol": atol,
+            "rtol": rtol,
+            "max_abs_error": (lhs - rhs).abs().max().item(),
+        }
+    passed = all(result["passed"] for result in comparisons.values())
+    save(
+        out / "frozen-cpu-check.json",
+        {
+            "passed": passed,
+            "frozen_gold_sha256": sha(gold_path),
+            "candidate_sha256": sha(out / "candidate.pt"),
+            "checker_sha256": sha(out / "checker.json"),
+            "comparisons": comparisons,
+        },
+    )
+    require(passed, f"{out}: candidate differs from frozen CPU gold beyond WS1 tolerances")
 
 
 def execute(work, root, row, target, phase, runtime, completed):
@@ -577,6 +642,12 @@ def files_in(root):
 
 def required_artifacts(row, phase, out, platform):
     patterns = ARTIFACTS[row, phase]
+    if (row, phase) == ("15", "replay"):
+        patterns += tuple(
+            f"ws1/{case}/{name}"
+            for case in CASES
+            for name in ("frozen-gold.pt", "frozen-cpu-check.json")
+        )
     if (row, phase) == ("15", "trace"):
         patterns += ("empty/empty-0.json", "empty/empty-1.json") + tuple(
             f"active/active-{i}.json" for i in range(6)

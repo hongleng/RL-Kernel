@@ -1,0 +1,81 @@
+name: Publish QW4 gfx950 recovery image
+
+on:
+  push:
+    branches: [infra/qw4-gfx950-recovery]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: qw4-gfx950-recovery
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/hongleng/rl-kernel/qw4-batch-gfx950
+
+jobs:
+  image:
+    if: github.repository == 'hongleng/RL-Kernel'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Stage the locked recovery inputs
+        run: |
+          set -euo pipefail
+          context="$RUNNER_TEMP/qw4-overlay"
+          mkdir -p "$context/tools"
+          cp docker/qw4-batch/{prepare,run,target15}.py "$context/tools/"
+          cp docker/qw4-ghcr/context-gfx950-recovery.json "$context/context.json"
+          for gold in docker/qw4-ghcr/inputs/fixtures/*/frozen-gold.pt; do
+            (cd docker/qw4-ghcr && cp --parents "${gold#docker/qw4-ghcr/}" "$context/")
+          done
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build, check and publish the gfx950 recovery image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ runner.temp }}/qw4-overlay
+          file: docker/qw4-ghcr/Dockerfile.gfx950-recovery
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:qw4-20261211-recovery
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Verify the published context and export CPU image-check evidence
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/qw4-gfx950-evidence"
+          empty="$RUNNER_TEMP/qw4-empty-context"
+          mkdir -p "$out" "$empty"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="$IMAGE@$DIGEST"
+          printf '%s\n' "$ref" > "$out/image-reference.txt"
+          printf '%s\n' "$GITHUB_SHA" > "$out/infrastructure-commit.txt"
+          docker buildx imagetools inspect --raw "$ref" > "$out/registry-manifest.json"
+          docker buildx build --platform linux/amd64 --build-context "published=docker-image://$ref" \
+            --output "type=local,dest=$out" --file - "$empty" <<'DOCKERFILE'
+          FROM scratch
+          COPY --from=published /opt/qw4/context.json /context.json
+          COPY --from=published /opt/qw4-image-check-recovery /image-check
+          DOCKERFILE
+          cmp "$out/context.json" docker/qw4-ghcr/context-gfx950-recovery.json
+          cat "$out/image-reference.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: qw4-gfx950-recovery-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qw4-gfx950-evidence
+          if-no-files-found: ignore

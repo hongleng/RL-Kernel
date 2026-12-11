@@ -101,6 +101,7 @@ def prepare(cache, publication, out, ref_receipt):
                     for member, target_name in (
                         ("fixture.pt", "fixture.pt"),
                         ("manifest.json", "input-manifest.json"),
+                        ("gold.pt", "frozen-gold.pt"),
                     )
                 }
                 for member in archive:

@@ -7,7 +7,7 @@ import subprocess
 import sys
 from time import perf_counter
 
-from common import require, save, trace_kernels
+from common import load, require, save, trace_kernels
 from matrix import BIND, MODEL, PRE
 from review import profiled_folds
 import torch
@@ -15,6 +15,59 @@ import torch
 GATED_NAMES = ("rmsnorm_gated_fwd_kernel", "rmsnorm_gated_bwd_dx_kernel")
 FOLD = {"sm90": "reduce_rows_fp32_left_fold", "gfx950": "_rmsnorm_gated_dw_fold"}
 GATES_NAMES = ("_gdn_gates_kernel", "_gdn_l2norm_kernel")
+EMPTY_PRE = f"{PRE}::test_empty_tokens_have_empty_outputs_and_zero_parameter_vjp"
+
+
+def empty_gate_folds(node, target, trace, selected):
+    if not selected:
+        return []
+    require(
+        target == "sm90" and node == EMPTY_PRE and len(selected) == 2,
+        f"{node}: empty target launched kernels",
+    )
+    events = load(trace)["traceEvents"]
+    for kernel in selected:
+        args = kernel["args"]
+        external_id = args.get("External id")
+        correlation = args.get("correlation")
+        require(
+            FOLD[target] in kernel["name"]
+            and external_id is not None
+            and correlation is not None
+            and args.get("stream") is not None,
+            f"{node}: unexpected or unattributed empty kernel {kernel['name']}",
+        )
+        scopes = [
+            e for e in events
+            if e.get("cat") == "cpu_op" and e.get("name") == "GDNDecayBetaBackward"
+            and e.get("args", {}).get("External id") == external_id
+        ]
+        launches = [
+            e for e in events
+            if e.get("cat") in ("cuda_runtime", "cuda_driver")
+            and e.get("args", {}).get("correlation") == correlation
+            and e.get("args", {}).get("External id") == external_id
+        ]
+        require(
+            len(scopes) == len(launches) == 1
+            and scopes[0]["tid"] == launches[0]["tid"]
+            and scopes[0]["ts"] <= launches[0]["ts"] < scopes[0]["ts"] + scopes[0]["dur"],
+            f"{node}: empty fold is not attributable to Gates parameter VJP",
+        )
+    require(
+        len({k["args"]["correlation"] for k in selected}) == len(selected),
+        f"{node}: duplicate fold correlations",
+    )
+    return [
+        {
+            "name": k["name"],
+            "stream": k["args"]["stream"],
+            "correlation": k["args"]["correlation"],
+            "external_id": k["args"]["External id"],
+            "duration_us": k["dur"],
+        }
+        for k in selected
+    ]
 
 
 def operations(tokens, dtype_name, device):
@@ -86,7 +139,7 @@ def capture(out, target, mode):
     if mode == "empty":
         nodes = [
             f"{MODEL}::test_empty_output_and_gradients[{device}]",
-            f"{PRE}::test_empty_tokens_have_empty_outputs_and_zero_parameter_vjp",
+            EMPTY_PRE,
         ]
         if target == "sm90":
             nodes.append(f"{BIND}::test_empty_forward_and_backward")
@@ -126,13 +179,15 @@ def capture(out, target, mode):
         trace = out / f"{mode}-{index}.json"
         kernels = trace_kernels(trace)
         names = (*GATED_NAMES, FOLD[target], *GATES_NAMES)
+        matched = [k for k in kernels if any(name in k["name"] for name in names)]
         selected = [
             (k["name"], k["args"].get("stream"), k["args"].get("correlation"), k["dur"])
-            for k in kernels
-            if any(name in k["name"] for name in names)
+            for k in matched
         ]
+        record = {"node": node, "trace": trace.name, "kernels": selected}
         if mode == "empty":
-            require(not selected, f"{node}: empty target launched kernels")
+            record["gates_parameter_vjp_folds"] = empty_gate_folds(node, target, trace, matched)
+            record["kernels"] = []
         else:
             if index == 0:
                 expected = (*GATED_NAMES, FOLD[target])
@@ -156,7 +211,7 @@ def capture(out, target, mode):
                     len({e[1] for e in selected}) == 1,
                     "gate and QK launches used different streams",
                 )
-        evidence.append({"node": node, "trace": trace.name, "kernels": selected})
+        evidence.append(record)
     save(out / f"{mode}-trace.json", evidence)
 
 
