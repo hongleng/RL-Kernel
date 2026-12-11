@@ -1,4 +1,4 @@
-2.12.1+cu126 cuda _CudaDeviceProperties(name='NVIDIA GeForce RTX 3050 Ti Laptop GPU', major=8, minor=6, total_memory=4095MB, multi_processor_count=20, uuid=cef2c1cc-276c-142a-b48d-a267ac5bbfbb, pci_bus_id=1, pci_device_id=0, pci_domain_id=0, L2_cache_size=2MB)
+2.12.1+cu126 cuda NVIDIA GeForce RTX 3050 Ti Laptop GPU (SM86, 4095 MiB)
 witness gain 1.1872185468673706 0x3f97f6c7
 A updated residual bitwise equal
 BF16 midpoint even endpoints [1.0, 1.015625]
