@@ -70,7 +70,7 @@
     "tools/nodes/15-gfx950-test.txt": "768709e60040621830686e9274aeb54a608ce4c954aa31f836b781ce7f6e63c1",
     "tools/nodes/15-sm90-plain-dispatch.txt": "8c68fa5e49f4ded52d31e0d518ad652591b51cdfa2846c7027a5668c60d18bf1",
     "tools/nodes/15-sm90-test.txt": "811e9695f5f9108704aa4fb36b1d74c31d4354354712eb39dba50d558a621c28",
-    "tools/platform_check.py": "7bdd1567088921e19def1fdd3f8b82e396c319f82ddbb8948a06ba1b7fa757e1",
+    "tools/platform_check.py": "26d3c4ba295ca532f278b829308b1c0b0fb6ce71f6de9109723b8c0efd6dd940",
     "tools/prepare.py": "69ba5b5da04d26b6c9dfeab8a365e74239a35f2d2571cc0636f3080ac9bb752f",
     "tools/python-bin/python": "c71afd4970068acdc97f9f9288b64c9de5a5ee0f19c8df7c2f5358074ddec3d5",
     "tools/requirements.txt": "be3997f099529db728245da0b0e3192550d037a0db4fde7139364d6e9112ddb0",

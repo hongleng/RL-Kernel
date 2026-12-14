@@ -1,6 +1,5 @@
-FROM ghcr.io/hongleng/rl-kernel/qw4-batch-gfx950@sha256:03302fbcafcbcde607a0f6452b78de872d298c523a939492dde5aec0702ad24c
+FROM ghcr.io/hongleng/rl-kernel/qw4-batch-gfx950@sha256:da7ae49e5348922b92653c7ad05c479f5eef15ce34cda2f4f82ae7981374e8c2
 WORKDIR /opt/qw4
-COPY tools/ /opt/qw4/tools/
-COPY inputs/ /opt/qw4/inputs/
+COPY tools/platform_check.py /opt/qw4/tools/platform_check.py
 COPY context.json /opt/qw4/context.json
-RUN TZ=UTC python -B tools/run.py image-check --platform gfx950 --out /opt/qw4-image-check-recovery
+RUN TZ=UTC python -B tools/run.py image-check --platform gfx950 --out /opt/qw4-image-check-mi350x

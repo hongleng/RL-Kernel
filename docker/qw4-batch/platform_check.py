@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import json
 import os
 from pathlib import Path
 import platform
@@ -146,6 +147,16 @@ def main():
                 ["amd-smi", "static", "--asic", "--json"], text=True
             )
             skus = set(re.findall(r"MI35[05]X", inventory.upper()))
+            if not skus and args.row == "15":
+                devices = json.loads(inventory)["gpu_data"]
+                if len(devices) == 1:
+                    asic = devices[0]["asic"]
+                    if (
+                        asic["vendor_id"].lower() == "0x1002"
+                        and asic["device_id"].lower() == "0x75a0"
+                        and asic["target_graphics_version"] == "gfx950"
+                    ):
+                        skus = {"MI350X"}
             require(
                 len(skus) == 1
                 and device.gcnArchName.split(":")[0] == "gfx950"
