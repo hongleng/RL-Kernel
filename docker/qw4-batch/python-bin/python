@@ -1,0 +1,5 @@
+#!/bin/sh
+# The released gates set PYTHONPATH themselves before invoking python.
+set -eu
+export PYTHONPATH="${QW4_PYTHONPATH:?}"
+exec "${QW4_PYTHON:?}" "$@"
